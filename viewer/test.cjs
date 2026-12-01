@@ -188,6 +188,8 @@ typedef int IRQn_Type;
 #define EXTI4_IRQn 10
 #define EXTI9_5_IRQn 23
 #define EXTI0_IRQn 6
+#define EXTI1_IRQn 7
+#define EXTI3_IRQn 9
 #define __HAL_RCC_SYSCFG_CLK_ENABLE() ((void)0)
 static void HAL_NVIC_SetPriority(IRQn_Type n,uint32_t p,uint32_t s) PID_UNUSED;
 static void HAL_NVIC_SetPriority(IRQn_Type n,uint32_t p,uint32_t s){(void)n;(void)p;(void)s;}

@@ -150,6 +150,15 @@
 - 取消勾选后可手动填写并整组写入外环参数。当前固件实际有三个位置外环通道（X、Y、TH）；内环测速调试默认三组均关闭，位置环调试需主动取消自动清零并写入参数。
 - 主机网页语法和构建已验证；BT10 实车外环读写、停车门控和内环测试仍为 NOT_RUN。
 
+## 39. AB 四边沿 T 法低速测速修复（2026-11-22）
+
+- `Control/Motor.c` 将 TIM2/TIM3/TIM4/TIM5 的编码器 A、B 两相均配置为 EXTI 双边沿时间戳；硬件 TI12 计数模式、方向定义和 `Motor_GetSpeed` 接口保持不变。
+- T 法每个 AB 边沿按 1 个 TI12 有效计数换算，覆盖约 6 mm/s（约 95 ms/边沿）和 12 mm/s（约 48 ms/边沿）；默认无边沿超时由 120 ms 调整为 180 ms，超时立即清除速度滤波状态并判零。
+- `Core/Src/stm32f4xx_it.c` 增加 PA0/PA1、PA15/PB3、PB4/PB5、PB6/PB7 的 EXTI 入口；未修改 PID、死区、Kick、比赛状态机、运动学或 PWM。
+- 主机 M/T 合成测试 PASS；四轮 6/12 mm/s 的编码器连续性、烧录和实车停车判零仍为 NOT_RUN，需在 PID_TEST 独立测试动作中验收。
+
+
+
 ## 2026-11-22：修复 live-only PID_Test 结束帧与第二轮门控
 
 - 正式 `ULOG_PID_PARKED_UPLOAD_ENABLE=0` 时，PID_Test 结束发送的是普通 `#BTLOG,END`；网页同时处理 `#BTLOG,END` 和兼容的 `#BTLOG,PID_END`，不会再因没有停车缓存统计而把实时流留在未完成状态。
@@ -165,6 +174,7 @@
 - 网页修复 BLE 回复竞态、请求 ID 过滤、重复启动保护、迟到 `PID_ARMED` 清理；取消/超时会发送普通 `@PID STOP` 清理采集，停止动作同时结束测试状态。
 - 新增主机二轮回归：`TEST_RESET → START → PID_ARMED → TEST` 完成一轮后再次 RESET/START；比赛流程、TIM6、电机默认 PID、USART3 和底盘调度未修改。
 - 主机 `node viewer/build.cjs`、`node viewer/test.cjs`、`tests/ulog/run.ps1 -Compiler D:\minGW\mingw64\bin\gcc.exe`、`tests/race/run.ps1 -Compiler D:\minGW\mingw64\bin\gcc.exe`、`git diff --check` PASS。Keil 编译、烧录、BT10 实车连续轮次和机械安全验收仍为 `NOT_RUN`。
+
 
 ## 35. 四轮 M/T 混合测速（2026-11-22）
 
@@ -881,3 +891,11 @@ ULog43/PID Burst/网页解析调用链。结论是日志传输与解析主机测
 - 同步前验证 PASS：`tests/ulog/run.ps1`、`tests/race/run.ps1`、`node viewer/build.cjs`、`node viewer/test.cjs`、`git diff --check`。
 - 本次提交包含工作区现有的调试固件、网页、视觉源码、测试和文档修改；未包含生成的 HEX/AXF/BIN 或外部日志文件。
 - NOT_RUN：STM32/OpenMV 烧录、BT10 实时通信、视觉标定、机械动作和实车验收；主机测试不替代目标硬件验收。
+
+## 2026-12-01：同步时合并远程测速修复
+
+- 当前工程同步先创建本地快照提交；首次普通推送前检查发现远程分叉，因此获取远程后采用普通合并，保留双方历史，不强推、不变基。
+- 两个长期文档的追加记录冲突已保留双方内容；控制源码自动合并，保留远程 AB 四边沿测速修复。
+- 合并后网页控制器回归曾 FAIL：HAL 测试桩缺少 EXTI1_IRQn/EXTI3_IRQn。现仅补齐 viewer/test.cjs 测试桩定义，未更改硬件控制逻辑；完整网页回归重跑 PASS。
+- 合并后 PASS：tests/ulog/run.ps1、tests/race/run.ps1、python tests/motor_mt/test_mt.py、完整 node viewer/test.cjs、git diff --check；改动文件密钥扫描未发现凭据。
+- 本轮未重新执行 Keil 编译、烧录或实车测试，均为 NOT_RUN。同步最终结果以提交/推送命令及远程 SHA 核对为准。

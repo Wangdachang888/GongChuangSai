@@ -114,6 +114,14 @@
 - 在线死区补偿输入和固件校验上限扩展到 `1000`。
 - 主机回归通过；自转方向、最大死区和实车机械安全仍为 `NOT_RUN`。
 
+## 2026-11-22：修复 AB 四边沿 T 法低速测速归零
+
+- 四路编码器 A/B 两相均启用 EXTI 上升沿和下降沿时间戳，保留 TIM2/TIM3/TIM4/TIM5 的 TI12 硬件计数；每个 AB 边沿按 1 个有效计数换算，避免 CH1 单边沿在 6 mm/s 时约 380 ms 间隔而触发超时。
+- T 法无边沿超时从 120 ms 调整为 180 ms，覆盖约 6 mm/s 与 12 mm/s；超时直接清除速度 LPF，避免停车后残留旧速度。
+- 未修改 PID、前馈、死区、Kick、PWM、运动学或比赛状态机。主机合成测试 PASS；烧录和四轮实车 6/12 mm/s 验证 NOT_RUN。
+
+
+
 ## 2026-11-22：修复 live-only PID_Test 的第二轮网页门控
 
 - 正式关闭停车自动上传时，固件终态发送普通 `#BTLOG,END`；网页现在把它和兼容的 `#BTLOG,PID_END` 都识别为实时流结束。
@@ -128,6 +136,7 @@
 - 网页在发送前登记 PID 请求，严格按请求 ID接收回复；防止重复启动，超时/取消/迟到 ARM 会清理普通采集，`PID_END` 清除旧的待启动状态。
 - 新增二轮主机回归，覆盖第一轮结束后 RESET/START 再次收到 ARM；未改变比赛流程、TIM6、电机默认 PID、USART3 或底盘调度。
 - 验证：`node viewer/build.cjs`、`node viewer/test.cjs`、`tests/ulog/run.ps1 -Compiler D:\minGW\mingw64\bin\gcc.exe`、`tests/race/run.ps1 -Compiler D:\minGW\mingw64\bin\gcc.exe`、`git diff --check` PASS。Keil/BT10 实车连续测试 NOT_RUN。
+
 
 ## 2026-11-22：四轮 M/T 混合测速改造
 
@@ -629,3 +638,11 @@
 - 同步前验证 PASS：`tests/ulog/run.ps1`、`tests/race/run.ps1`、`node viewer/build.cjs`、`node viewer/test.cjs`、`git diff --check`。
 - 本次提交包含工作区现有的调试固件、网页、视觉源码、测试和文档修改；未包含生成的 HEX/AXF/BIN 或外部日志文件。
 - NOT_RUN：STM32/OpenMV 烧录、BT10 实时通信、视觉标定、机械动作和实车验收；主机测试不替代目标硬件验收。
+
+## 2026-12-01：同步时合并远程测速修复
+
+- 当前工程同步先创建本地快照提交；首次普通推送前检查发现远程分叉，因此获取远程后采用普通合并，保留双方历史，不强推、不变基。
+- 两个长期文档的追加记录冲突已保留双方内容；控制源码自动合并，保留远程 AB 四边沿测速修复。
+- 合并后网页控制器回归曾 FAIL：HAL 测试桩缺少 EXTI1_IRQn/EXTI3_IRQn。现仅补齐 viewer/test.cjs 测试桩定义，未更改硬件控制逻辑；完整网页回归重跑 PASS。
+- 合并后 PASS：tests/ulog/run.ps1、tests/race/run.ps1、python tests/motor_mt/test_mt.py、完整 node viewer/test.cjs、git diff --check；改动文件密钥扫描未发现凭据。
+- 本轮未重新执行 Keil 编译、烧录或实车测试，均为 NOT_RUN。同步最终结果以提交/推送命令及远程 SHA 核对为准。
