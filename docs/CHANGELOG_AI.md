@@ -646,3 +646,9 @@
 - 合并后网页控制器回归曾 FAIL：HAL 测试桩缺少 EXTI1_IRQn/EXTI3_IRQn。现仅补齐 viewer/test.cjs 测试桩定义，未更改硬件控制逻辑；完整网页回归重跑 PASS。
 - 合并后 PASS：tests/ulog/run.ps1、tests/race/run.ps1、python tests/motor_mt/test_mt.py、完整 node viewer/test.cjs、git diff --check；改动文件密钥扫描未发现凭据。
 - 本轮未重新执行 Keil 编译、烧录或实车测试，均为 NOT_RUN。同步最终结果以提交/推送命令及远程 SHA 核对为准。
+## 2026-12-01：视觉启动无空闲应答的排查补丁
+
+- 合入用户preview_fixed的三处兼容修正；给空闲预览snapshot增加一次异常退出预览的保护，避免普通取帧异常终止通信主循环。保留LCD同步SPI和get_pixel((x,y))修正。
+- 增加OpenMV IDE的串口初始化/CANCEL接收/IDLE发送诊断；不周期广播READY、不延长或取消STM32真实空闲握手，不改硬件资源、控制器及比赛任务。
+- 用户诊断为有效帧0/错帧0/无UART故障，实际根因尚需结合IDE输出和双向接线核对，不能声称本补丁已经修复用户实车通信。
+- PASS：完整race主机回归（新增空闲预览异常后CANCEL/STATUS恢复）、Python语法、git diff --check。Keil SKIP（无固件修改）；真实OpenMV/USART3/网页恢复NOT_RUN。

@@ -189,6 +189,7 @@ def main():
     qr_pending_code = ''
     qr_last_send = 0
     last_wait_report = 0
+    idle_preview_enabled = True
 
     def idle():
         # Stop processing; keep the verified disk lock across consecutive
@@ -219,6 +220,7 @@ def main():
                                 int(area.confirmed if job is None or job.kind in ('AREA','MATERIAL_ALIGN','MATERIAL_PICK') else disk_locked),
                                 int(board.locked()), board.completed)
                 elif command == 'CANCEL' and len(packet) == 1:
+                    print('VISION RX CANCEL: confirming IDLE')
                     if job is not None:
                         serial.send('CANCELLED', job.kind, job.target)
                         idle()
@@ -434,6 +436,15 @@ def main():
                 serial.send('ERR', str(exc).replace(',', '_'))
 
         if job is None:
+            # Preview must not kill the command loop or continually starve
+            # CANCEL/STATUS after a capture error. Disable only idle preview;
+            # a requested job still attempts its own real camera capture.
+            if idle_preview_enabled:
+                try:
+                    cam.snapshot()
+                except Exception as exc:
+                    idle_preview_enabled = False
+                    print('IDLE preview disabled; UART remains active:', exc)
             time.sleep_ms(C.JOB_IDLE_SLEEP_MS)
             continue
         now = time.ticks_ms()

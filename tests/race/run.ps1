@@ -188,6 +188,20 @@ assert ('ERR','MATERIAL_CAMERA_FAILED') in Serial.sent
 assert ('ACK','ALIGN_MATERIAL',6,9) not in Serial.sent
 assert Serial.sent[-1][0:2]==('STATUS','IDLE')
 print('PASS: real material tracker consecutive sightings/raw coordinates and detector failure recovery')
+# Idle preview is optional. A capture exception must not terminate UART
+# processing, repeat every poll, or emit unsolicited READY during an ALIGN.
+clock=Clock();Serial.sent=[];packets=[[],[],[('CANCEL',)],[('STATUS',)]]
+preview_calls=[]
+def broken_idle_preview():
+    preview_calls.append(1)
+    raise RuntimeError('idle preview capture failed')
+env.update(time=clock,camera_create=lambda:NS(snapshot=broken_idle_preview),camera_mode=lambda *a:None)
+try: env['main']()
+except Finished: pass
+assert len(preview_calls)==1
+assert Serial.sent.count(('READY','IDLE'))==1
+assert ('ACK','IDLE') in Serial.sent and Serial.sent[-1][0:2]==('STATUS','IDLE')
+print('PASS: idle preview failure preserves CANCEL/STATUS and disables repeated capture')
 # Execute the actual top-face detector: explicit static mode alone may omit disk.
 tree=ast.parse(Path('vision_openmv_stm32_v4_redownload/OpenMV/utils.py').read_text(encoding='utf-8'))
 tree.body=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='material_candidates']

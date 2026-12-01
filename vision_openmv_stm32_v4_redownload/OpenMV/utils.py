@@ -80,7 +80,11 @@ class TaskBoard:
 class TaskLCD:
     # SAME LCD configuration that passed standalone and QR demo testing.
     def __init__(self):
-        self.lcd = display.SPIDisplay(width=C.LCD_WIDTH, height=C.LCD_HEIGHT)
+        # Preserve the H7 Plus synchronous SPI profile from the preview fix.
+        import gc
+        gc.collect()
+        self.lcd = display.SPIDisplay(width=C.LCD_WIDTH, height=C.LCD_HEIGHT,
+                                      refresh=30, triple_buffer=False)
         self.lcd.backlight(C.LCD_BACKLIGHT)
         self.canvas = image.Image(C.LCD_WIDTH, C.LCD_HEIGHT, image.RGB565)
         self.signature = None
@@ -1632,6 +1636,7 @@ class PacketSerial:
         self.bad = 0
         self.rx_seq = 0
         self.rx_seq_valid = False
+        print('VISION UART%d READY %d' % (C.UART_ID, C.UART_BAUD))
 
     def send(self, *parts):
         body = ','.join(str(p) for p in parts)
@@ -1642,6 +1647,8 @@ class PacketSerial:
         for ch in header:
             crc ^= ord(ch)
         self.uart.write(('@%s*%02X\n' % (header, crc)).encode('ascii'))
+        if parts in (('ACK', 'IDLE'), ('IDLE',), ('READY', 'IDLE')):
+            print('VISION TX:', body)
         self.seq = (self.seq + 1) % 65536
         return True
 
@@ -1835,7 +1842,7 @@ def bright_disk_core(gray, geometry, config):
     for x, y in pts:
         if 0 <= x < gray.width() and 0 <= y < gray.height():
             try:
-                if gray.get_pixel(x, y) >= config.AREA_LIGHT_MIN:
+                if gray.get_pixel((x, y)) >= config.AREA_LIGHT_MIN:
                     hits += 1
             except Exception:
                 return False

@@ -899,3 +899,9 @@ ULog43/PID Burst/网页解析调用链。结论是日志传输与解析主机测
 - 合并后网页控制器回归曾 FAIL：HAL 测试桩缺少 EXTI1_IRQn/EXTI3_IRQn。现仅补齐 viewer/test.cjs 测试桩定义，未更改硬件控制逻辑；完整网页回归重跑 PASS。
 - 合并后 PASS：tests/ulog/run.ps1、tests/race/run.ps1、python tests/motor_mt/test_mt.py、完整 node viewer/test.cjs、git diff --check；改动文件密钥扫描未发现凭据。
 - 本轮未重新执行 Keil 编译、烧录或实车测试，均为 NOT_RUN。同步最终结果以提交/推送命令及远程 SHA 核对为准。
+## 2026-12-01：视觉启动超时诊断与空闲预览恢复
+
+- 用户实测 RING_CAMERA_TIMEOUT：有效帧0/错帧0，RX已开启，RX/TX故障0。只能证明STM32未解析到完整相机帧，不能证明串口双向接通，也不能把错过一次READY确定为根因；原CANCEL→IDLE握手及2秒超时保留，不用周期READY绕过握手。
+- 将用户preview_fixed包中的空闲预览、LCD同步SPI配置和get_pixel元组调用合入现有OpenMV三文件目录；空闲snapshot异常后禁用本次启动的空闲预览，命令循环继续响应CANCEL/STATUS。任务识别仍进行真实取帧，不因预览失败伪造图像结果；相机原生永久阻塞仍不能由Python异常捕获恢复。
+- OpenMV IDE增加VISION UART3 READY 115200、VISION RX CANCEL及VISION TX空闲应答打印，区分程序未启动、下行未达和上行未达。TX打印只代表软件已尝试写串口，不证明线路交付。上传当前目录的main.py/utils.py/config.py，不再使用原压缩包覆盖本轮修复；config.py未变。STM32/网页未改，本轮不要求重新烧录STM32。
+- PASS：tests/race/run.ps1完整回归（实际OpenMV主循环注入空闲取帧异常，确认只尝试一次且CANCEL/STATUS仍响应、没有周期READY）、Python语法检查、git diff --check。Keil SKIP（无STM32修改）；真实相机运行、UART接线、耗时和网页启动恢复NOT_RUN，未烧录或发车。
