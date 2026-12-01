@@ -21,6 +21,7 @@ static void fail(AppRingAlign *align, const char *reason)
     restore_limits(align);
     align->active = 0U;
     align->failed = 1U;
+    align->observed.valid = 0U;
 }
 
 static uint8_t compute_step(const AppRingAlign *align, float *body_x,
@@ -78,6 +79,7 @@ void AppRingAlign_Init(AppRingAlign *align, VisionContext *vision,
     float determinant;
     if (align == 0) return;
     memset(align, 0, sizeof(*align));
+    align->mode = RING_ALIGN_SINGLE;
     align->vision = vision;
     align->chassis = chassis;
     if (config != 0) align->config = *config;
@@ -94,12 +96,15 @@ uint8_t AppRingAlign_Start(AppRingAlign *align, uint8_t target, uint32_t now_ms)
 {
     if (align == 0 || align->vision == 0 || align->chassis == 0 ||
         align->active) return 0U;
-    if (!Vision_StartRingAlign(align->vision, target, now_ms)) return 0U;
+    if (!(align->material ? Vision_StartMaterialAlign(align->vision, target, now_ms) :
+                           Vision_StartRingAlign(align->vision, target, now_ms))) return 0U;
     align->active = 1U;
     align->succeeded = 0U;
     align->failed = 0U;
     align->correction_count = 0U;
+    align->total_corrections = 0U;
     align->stable_started = 0U;
+    memset(&align->observed, 0, sizeof(align->observed));
     return 1U;
 }
 
@@ -118,8 +123,11 @@ void AppRingAlign_Poll(AppRingAlign *align, uint32_t now_ms)
     float omega;
     float cos_theta;
     float sin_theta;
+    uint32_t irq;
     if (align == 0 || !align->active || align->vision == 0 ||
         align->chassis == 0) return;
+    if (align->vision->ring.observation_lost || Vision_RingFailed(align->vision))
+        align->observed.valid = 0U;
     if (Vision_RingSucceeded(align->vision)) {
         restore_limits(align);
         align->active = 0U;
@@ -146,8 +154,17 @@ void AppRingAlign_Poll(AppRingAlign *align, uint32_t now_ms)
     }
     if (Vision_GetRingState(align->vision) == VISION_RING_WAIT_POS &&
         (uint32_t)(now_ms - Vision_RingStepStartedAt(align->vision)) >
+        (Vision_RingStep(align->vision) == 0U ? VISION_RING_ACQUIRE_TIMEOUT_MS :
+                                               VISION_RING_STEP_TIMEOUT_MS)) {
+        fail(align, Vision_RingStep(align->vision) == 0U ?
+             "RING_ACQUIRE_TIMEOUT" : "RING_POS_TIMEOUT");
+        (void)Vision_SendBody(align->vision, "CANCEL");
+        return;
+    }
+    if (Vision_GetRingState(align->vision) == VISION_RING_WAIT_IDLE &&
+        (uint32_t)(now_ms - Vision_RingStepStartedAt(align->vision)) >
         VISION_RING_STEP_TIMEOUT_MS) {
-        fail(align, "RING_POS_TIMEOUT");
+        fail(align, "RING_IDLE_TIMEOUT");
         (void)Vision_SendBody(align->vision, "CANCEL");
         return;
     }
@@ -157,10 +174,25 @@ void AppRingAlign_Poll(AppRingAlign *align, uint32_t now_ms)
             fail(align, "RING_POS_STALE");
             return;
         }
+        align->observed = *position;
+        if (align->mode == RING_ALIGN_OBSERVE) {
+            (void)Vision_RingObserveNext(align->vision, now_ms);
+            return;
+        }
         if (fabsf((float)position->dx) <= align->config.tolerance_x_px &&
             fabsf((float)position->dy) <= align->config.tolerance_y_px) {
-            if (!Vision_RingMarkStable(align->vision, now_ms))
+            if (align->mode == RING_ALIGN_TRACK) {
+                if (align->vision->ring.good_count < VISION_RING_STABLE_COUNT)
+                    align->vision->ring.good_count++;
+                align->correction_count = 0U;
+                (void)Vision_RingObserveNext(align->vision, now_ms);
+                return;
+            }
+            if (!Vision_RingMarkStable(align->vision, now_ms)) {
+                restore_limits(align);
                 align->active = 0U;
+                align->failed = 1U;
+            }
             return;
         }
         align->stable_started = 0U;
@@ -170,14 +202,19 @@ void AppRingAlign_Poll(AppRingAlign *align, uint32_t now_ms)
                  "RING_NOT_CONVERGING" : "RING_CALIBRATION_INVALID");
             return;
         }
+        align->total_corrections++;
+        irq=__get_PRIMASK(); __disable_irq();
         Mecanum_GetPosition(align->chassis, &x, &y, &theta);
+        __set_PRIMASK(irq);
         cos_theta = cosf(theta);
         sin_theta = sinf(theta);
         world_x = body_x * cos_theta - body_y * sin_theta;
         world_y = body_x * sin_theta + body_y * cos_theta;
         update_limits(align);
+        irq=__get_PRIMASK(); __disable_irq();
         align->chassis->body_frame = 0U;
         Mecanum_SetPositionMode(align->chassis, x + world_x, y + world_y, theta);
+        __set_PRIMASK(irq);
         Vision_RingMarkMoving(align->vision, now_ms);
         return;
     }
@@ -204,6 +241,7 @@ void AppRingAlign_Cancel(AppRingAlign *align)
 {
     if (align == 0 || !align->active) return;
     Vision_RingFail(align->vision, "CANCELLED");
+    align->observed.valid = 0U;
     restore_limits(align);
     Mecanum_Stop(align->chassis);
     align->active = 0U;

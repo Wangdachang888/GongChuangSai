@@ -14,7 +14,7 @@
 | `App/race_fsm.c` | 启停区、路线动作、扫描、到位、取消、超时和故障状态 | 直接操作硬件 UART 或舵机 |
 | `App/race_task_plan.c` | 根据二维码颜色/位置生成和推进任务计划 | 直接写底盘目标 |
 | `Hardware/vision.c` | USART3 字节流、V4/旧协议、二维码和圆环握手数据 | 直接调用 `Mecanum_SetPositionMode` |
-| `App/app_ring_align.c` | 圆环标定换算、限幅、停稳判定、底盘目标和完成握手 | 解析原始 UART 帧 |
+| `App/app_ring_align.c` | 圆环及PID_Test静止物料的标定换算、限幅、停稳判定、底盘目标和完成握手 | 解析原始 UART 帧 |
 | `App/app_pick_fsm.c` | 夹爪 PB14、机构旋转 PB15、升降步进和 PC7 转盘的非阻塞流程 | 控制底盘 |
 | `Hardware/bsp_uart_router.c` | 唯一 HAL UART 回调入口，按编译模式路由 | 阻塞发送或执行业务动作 |
 | `Hardware/bsp_stepper_openloop.c` 等 | D36/步进脉冲、方向、使能和运动曲线 | 解释比赛任务 |
@@ -142,10 +142,34 @@ USART2现有RX队列由bsp_ulog主循环有界解析GET/SET，调用AppRuntime�
 ## 11. 独立 PID 采集构建
 
 `PID_Test` 使用互斥的 `APP_MODE_PID_TEST` + `APP_PID_TEST_ENABLE=1`，默认比赛配置仍为关闭。
-仅 `AppRuntime` 接入物理按键、IMU/主循环健康检查、测试轮询和日志快照，调用
-`app_pid_test` → 既有 `Mecanum_SetBodySpeed` → 既有 10 ms 运动学 → 既有 5 ms 轮速 PID。
-不启动 AppRace、Square、Tune、视觉任务或机械动作，不使用位置环/航向修正。
+仅 `AppRuntime` 接入物理按键、IMU/主循环健康检查、测试轮询和日志快照。动作 0…7 调用
+`app_pid_test` → 既有 `Mecanum_SetBodySpeed` → 既有 10 ms 运动学 → 既有轮速 PID，使用高频 PID 流。
+动作 8 为独立位置外环路线测试，将启动姿态下的车体方向位移转换为世界目标，调用既有
+`Mecanum_SetPositionMode`；复用原 X/Y/TH 位置环和到位判断，临时限速并在结束恢复，使用普通 ULog43。
+动作 9 通过同一 `AppRingAlign` / `Vision` 启动数字圆环观察、单次对齐或持续跟踪；USART3 原路由在 PID_Test 也接入视觉，所有收发仍非阻塞。测试构建不启动 AppRace、Square 或 Tune；仅显式选择动作10才执行指定盘机械夹取，其他测试不启动机械动作；网页不自动清零外环或自动写入 PID。
 测试状态独立，不伪造比赛状态；运行中禁止停车上传/参数写入，终止后继续真实测速，
 按零目标/零输出/实际轮速条件走既有 500 ms 上传和参数访问门控。
 比赛 Target 显式排除测试源编译，测试所有函数/状态不进入比赛链接 Map；两个输出目录独立。
 操作、档位、安全限制见 [BT10 说明](../tools/BT10_BLE_RECEIVER.md) 的 PID_Test 章节。
+
+### 动作 9：数字圆环测试职责
+
+- `bsp_ulog` 只解析 `RINGCFG` / `RINGCAL` 并排队；`AppRuntime` 做开机、IMU、实际停车、状态门控和 10 Hz 元数据输出；`AppPidTest` 管理测试时限、停止、容差恢复。
+- `AppRingAlign` 默认仍为单次比赛模式。观察模式只请求下一帧，PID_Test 电机更新明确走零 PWM 测速；持续模式在容差内请求下一帧，在容差外复用原像素矩阵逆映射和唯一位置环。连续合格计数在新微调时归零。
+- 运动模式要求有效的 RAM 标定和非零 X/Y 位置环 Kp；不从零标定猜测车体运动方向。矩阵奇异性、步长、速度和时间均有限制。测试临时将位置容差收紧至不超过 0.5 mm，结束恢复，比赛默认容差不变。
+- `Vision_RingObserveNext` 沿用 STEP_DONE(...,0) 握手，无需修改 OpenMV V4 程序。目标、session、step 必须匹配；停止等待 IDLE 或空闲取消的 ACK,IDLE，迟到配置回复不能启动新动作。
+- 动作 9 使用普通 ULog43，另附 `#BTLOG,RING` 元数据；不启动 PID Burst，不新增中断或控制器。故障/取消后的下一轮复用 RESET 已确认的真实停车 500 ms，不修改 PID 写入门控。
+
+- PID_Test 圆环启动前，RINGCFG 延迟到相机 CANCEL→IDLE/ACK,IDLE 真实握手完成后回复；非阻塞等待 2 秒。未准备、准备超时或停止/复位后不能直接 RUN9。仅停车准备阶段可恢复 USART3 IT 故障和 ORE；比赛不启用该恢复，未增加回调或控制器。RING_DIAG 是诊断元数据，不改变 ULog43 数值列。
+
+### PID_Test 动作10：T形托盘指定格位夹取
+
+动作10通过PickFsm_StartSlot复用原机械状态机，固定盘号1/2/3和默认180°姿态，正反向均等待选盘完成后再升降。正向松爪完成后等待500ms，按D024允许托盘及夹持机构同时回转；等待托盘回默认及升降复位后终止。反向选盘取料、提起转出后托盘回默认，随后完成地面放料。配置/运动在主循环，TIM6和UART分配不变；底盘复用零PWM测速。新流程仅PID_Test显式调用，AppRace保持旧行为。启动前每轮确认人工零位，取消后不自动回零。
+
+### 静止物料视觉测试（2026-11-30）
+
+PID_Test动作9增加显式物料类型，复用上述视觉对齐控制器，不新增竞争的底盘目标写入者。USART3通过ALIGN_MATERIAL会话管理静止颜色目标，OpenMV复用原颜色/顶面检测及跟踪；只有此诊断入口可省略转盘径向条件。比赛JOB11～16、40/41/42及数字圆环格式保持原样。网页按对象保存独立标定，固件切换对象时使旧标定与相机准备失效。静止物料用MATERIAL_STATIC元数据，普通43列任务数据不改。
+
+### 视觉诊断启动应答的会话绑定（2026-11-30）
+
+PID_Test动作9的STARTED保留原7字段并追加session和started_ms；由应用层传给ULog格式化及保留队列，日志模块不读取视觉/底盘应用状态。网页使用匹配请求的应答绑定视觉20字段元数据，43列不变。旧固件7字段应答可解析但不能提供同等级的会话隔离。无线断连不等于STM32已收到停止指令，未实现BT10无线状态引脚或远程心跳停车。

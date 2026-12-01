@@ -36,7 +36,18 @@ inputs=ui[ui.index("void RaceInput_Init"):ui.index("void RaceUi_Init")]
 stop=runtime[runtime.index("static void stop_chassis_outputs"):runtime.index("/* PID_ACCESS_BEGIN:")]
 tick=runtime[runtime.index("uint8_t AppRuntime_ControlTick"):runtime.index("void AppRuntime_MotorTick")]
 extra='#include "app_pid_test.h"\n#include "race_ui.h"\n#include "race_config.h"\n'
+extra+='#include <stdio.h>\n#include <string.h>\nvoid Motor_Update(Motor_t *, float);\n'
 body=section("/* ULOG_SNAPSHOT_BEGIN */","/* ULOG_SNAPSHOT_END */")+section("/* PID_TEST_RUNTIME_BEGIN */","/* PID_TEST_RUNTIME_END */")
+chassis_source=Path("Control/mecanum_chassis.c").read_bytes().decode("gb18030",errors="replace")
+def actual_function(name):
+    start=chassis_source.index("static float "+name+"(") if name != "Mecanum_PositionLoop" else chassis_source.index("static void "+name+"(")
+    opening=chassis_source.index("{",start)
+    depth=1
+    for end in range(opening+1,len(chassis_source)):
+        depth += (chassis_source[end]=="{") - (chassis_source[end]=="}")
+        if not depth: return chassis_source[start:end+1]+"\n"
+    raise AssertionError("Unclosed actual controller function: "+name)
+position="#define PI 3.141592653589793f\n"+"".join(actual_function(name) for name in ("Angle_Normalize","PosPID_Calc","PosPID_CalcAngle","Mecanum_PositionLoop"))
 wrappers='''
 void PidFixture_Init(void) {
  s_pid_boot=s_pid_last_poll=s_pid_last_imu=HAL_GetTick();
@@ -47,8 +58,10 @@ void PidFixture_Init(void) {
 void PidFixture_Poll(void){pid_test_poll();}
 void PidFixture_Snapshot(void){update_ulog_snapshot();}
 void PidFixture_Observe(void){pid_edit_observe();}
+void PidFixture_MotorTick(Motor_t *m){pid_test_motor_tick(m);}
+void PidFixture_PositionTick(void){Mecanum_PositionLoop(&chassis,0.01f);}
 '''
-Path("tmp/runtime_pid_test.c").write_text(head+extra+constants+stop+block+inputs+body+tick+wrappers,encoding="utf-8")
+Path("tmp/runtime_pid_test.c").write_text(head+extra+constants+stop+block+inputs+body+tick+position+wrappers,encoding="utf-8")
 '@ | python -
     if ($LASTEXITCODE) { throw 'Runtime PID fixture extraction failed' }
     foreach ($profile in @('forward','lateral','reverse','lateralreverse','custom','badorder','badnan','badlimit','badzero','creep','creep012')) {
@@ -64,10 +77,10 @@ Path("tmp/runtime_pid_test.c").write_text(head+extra+constants+stop+block+inputs
         if ($profile -eq 'badlimit') { $testArgs += @('-DAPP_PID_TEST_INVALID','-DAPP_PID_TEST_HIGH_MPS=0.3f') }
         if ($profile -eq 'badzero') { $testArgs += @('-DAPP_PID_TEST_INVALID','-DAPP_PID_TEST_LOW_MPS=0.0f') }
         $binary = "tmp/test_pid_$profile.exe"
-        & $Compiler @common @testArgs tests/ulog/test_ulog.c App/app_pid_test.c Hardware/bsp_ulog.c tmp/runtime_pid_test.c -lm -o $binary
+        & $Compiler @common @testArgs tests/ulog/test_ulog.c App/app_pid_test.c App/app_pick_fsm.c App/app_pick_motion.c App/app_ring_align.c Hardware/vision.c Hardware/bsp_ulog.c tmp/runtime_pid_test.c -lm -o $binary
         if ($LASTEXITCODE) { throw "PID test compile failed: $profile" }
         $scenarios = @('unit')
-        if ($profile -eq 'forward') { $scenarios += @('flow','bootheld','cancel','watchdog','imu','feedback','capture','stale','rerun') }
+        if ($profile -eq 'forward') { $scenarios += @('flow','bootheld','cancel','watchdog','imu','feedback','capture','stale','rerun','ring','material','pick') }
         foreach ($scenario in $scenarios) {
             & (Join-Path $root $binary) $scenario
             if ($LASTEXITCODE) { throw "PID test failed: $profile $scenario" }
@@ -103,6 +116,21 @@ from pathlib import Path
 import csv
 import json
 from tools.bt10_ble_receiver import LogReceiver
+import struct, binascii
+voltage_payload = bytes([1, 3]) + struct.pack("<HIhh", 20, 100, 1234, 1378)
+voltage_frame = bytes([165, 90]) + voltage_payload + struct.pack("<H", binascii.crc_hqx(voltage_payload, 0xffff))
+voltage_lines = []
+voltage_receiver = LogReceiver(Path("tmp/pid_voltage_receiver.csv"), on_line=voltage_lines.append)
+for voltage_byte in voltage_frame:
+    voltage_receiver.feed(bytes([voltage_byte]))
+assert voltage_lines == ["#BTLOG,PID_VOLT,20,100,12.34,13.78\n"]
+voltage_bad = bytearray(voltage_frame)
+voltage_bad[10] ^= 1
+voltage_receiver.feed(voltage_bad + voltage_frame)
+assert len(voltage_lines) == 2 and voltage_receiver.dropped > 0
+voltage_receiver.close_durable()
+print("PASS Python: fragmented voltage frame, values, CRC rejection and resync")
+
 for name in ("pid_wire_test", "pid_async_wire"):
     wire = Path("tmp/" + name + ".bin").read_bytes()
     for chunk in (1, 7, 181):

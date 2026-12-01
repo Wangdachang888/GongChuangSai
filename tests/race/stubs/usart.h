@@ -4,6 +4,7 @@
 #define USART3 ((void *)3)
 #define HAL_OK 0
 #define HAL_ERROR 1
+#define __HAL_UART_CLEAR_OREFLAG(uart) ((void)(uart))
 typedef struct {
     void *Instance;
 #ifdef ULOG_TEST
@@ -16,4 +17,5 @@ void __disable_irq(void);
 void __set_PRIMASK(uint32_t mask);
 int HAL_UART_Receive_IT(UART_HandleTypeDef *uart, uint8_t *byte, uint16_t length);
 int HAL_UART_Transmit_IT(UART_HandleTypeDef *uart, uint8_t *byte, uint16_t length);
+int HAL_UART_Abort(UART_HandleTypeDef *uart);
 #endif

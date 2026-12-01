@@ -1193,9 +1193,13 @@ class DiskGate:
 
 # ==================== 顶部圆面识别 ====================
 
-def material_candidates(img, gray, disk):
+def material_candidates(img, gray, disk, static_test=False):
 
-    cx0, cy0, disk_r = disk
+    # Only the explicit static diagnostic bypasses turntable geometry.
+    # Keep the existing colour + top-face checks and production disk gate.
+    if disk is None and not static_test:
+        return []
+    cx0, cy0, disk_r = disk if disk is not None else (0, 0, 0)
 
     out = []
 
@@ -1210,7 +1214,7 @@ def material_candidates(img, gray, disk):
         )
 
         # 物料中心应位于转盘内部规定的分布区域
-        if not (
+        if not static_test and not (
             0.39 * disk_r
             <= d
             <= 0.96 * disk_r
@@ -1285,7 +1289,7 @@ def material_candidates(img, gray, disk):
                 + (yc - cy0) ** 2
             )
 
-            if not (
+            if not static_test and not (
                 0.35 * disk_r
                 <= radial_d
                 <= 1.00 * disk_r
@@ -1434,6 +1438,8 @@ class Track:
         self.last_sent = now
 
         self.hits = 1
+        self.fresh_hits = 1
+        self.measured_x, self.measured_y = det[1], det[2]
         self.misses = 0
 
         self.seen = True
@@ -1471,6 +1477,8 @@ class Track:
 
         self.quality = det[4]
 
+        self.fresh_hits = self.fresh_hits + 1 if self.misses == 0 else 1
+        self.measured_x, self.measured_y = det[1], det[2]
         self.hits += 1
         self.misses = 0
         self.seen = True
@@ -1651,6 +1659,11 @@ class PacketSerial:
             elif b == 10:
                 if self.rx:
                     p = self._decode(self.rx)
+                    # STM32 can reboot while this camera keeps running. A
+                    # checksum-valid CANCEL is always safe; accept it as the
+                    # new sequence boundary, without resetting board/task data.
+                    if p is not None and p[1] == ['CANCEL']:
+                        self.reset_rx_sequence()
                     if p is not None and self._accept_rx_seq(p[0]):
                         result.append(p[1])
                     else:

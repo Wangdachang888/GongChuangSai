@@ -70,7 +70,7 @@ class LogReceiver:
             self._file = self.output.open("wb")
 
     def feed(self, data: bytes) -> None:
-        """Demux bounded ASCII lines and 36-byte PID binary frames."""
+        """Demux ASCII, 36-byte wheel frames and 16-byte voltage frames."""
         self._pending.extend(data)
         while self._pending:
             if self._wire_resync:
@@ -89,16 +89,27 @@ class LogReceiver:
                     del self._pending[0]
                     self.dropped += 1
                     continue
-                if len(self._pending) < 36:
+                if len(self._pending) < 4:
                     return
-                f = bytes(self._pending[:36])
-                crc = binascii.crc_hqx(f[2:34], 0xFFFF)
-                if f[2] != 1 or f[3] not in (1, 2) or crc != int.from_bytes(f[34:36], "little"):
+                length = 16 if self._pending[3] == 3 else 20 if self._pending[3] == 4 else 36
+                if len(self._pending) < length:
+                    return
+                f = bytes(self._pending[:length])
+                crc = binascii.crc_hqx(f[2:-2], 0xFFFF)
+                if f[2] != 1 or f[3] not in (1, 2, 3) or crc != int.from_bytes(f[-2:], "little"):
                     del self._pending[0]
                     self.dropped += 1
                     self._wire_resync = True
                     continue
-                del self._pending[:36]
+                del self._pending[:length]
+                if f[3] == 3:
+                    seq, ms, driver, board = struct.unpack("<HIhh", f[4:14])
+                    self.handle_line(f"#BTLOG,PID_VOLT,{seq},{ms},{driver / 100:.2f},{board / 100:.2f}".encode("ascii"))
+                    continue
+                if f[3] == 4:
+                    seq, ms, fl, fr, rl, rr = struct.unpack("<HI4h", f[4:18])
+                    self.handle_line(f"#BTLOG,PID_IOUT,{seq},{ms},{fl / 10:.1f},{fr / 10:.1f},{rl / 10:.1f},{rr / 10:.1f}".encode("ascii"))
+                    continue
                 seq, ms, *values = struct.unpack("<HI12h", f[4:34])
                 row = ",".join([str(ms)] + [f"{v / 10:.1f}" for v in values])
                 prefix = f"#BTLOG,PID_LIVE,{seq}," if f[3] == 1 else "#BTLOG,PID,"

@@ -95,6 +95,14 @@ typedef struct {
     float rr_target;
     float rr_actual;
     float rr_output;
+    float fl_i_out;
+    float fr_i_out;
+    float rl_i_out;
+    float rr_i_out;
+    /* Latest filtered VIN values.  Vbat_Poll updates these at 10 Hz; the
+     * high-rate logger transports the most recent valid sample. */
+    float driver_voltage;
+    float board_voltage;
 } ULogPidSample;
 
 /* Parameter transport only. The application owns controller access and safety.
@@ -122,16 +130,34 @@ typedef enum {
     ULOG_PID_TEST_RUN = 1,
     ULOG_PID_TEST_STOP = 2,
     ULOG_PID_TEST_RESET = 3,
-    ULOG_PID_TEST_STATUS = 4
+    ULOG_PID_TEST_STATUS = 4,
+    ULOG_PID_TEST_CONFIG = 5,
+    ULOG_PID_TEST_ROUTE_CONFIG = 6,
+    ULOG_PID_TEST_RING_CONFIG = 7,
+    ULOG_PID_TEST_RING_CAL = 8,
+    ULOG_PID_TEST_PICK_CONFIG = 9,
+    ULOG_PID_TEST_MATERIAL_CONFIG = 10,
+    ULOG_PID_TEST_MATERIAL_CAL = 11
 } ULogPidTestCommand;
 typedef struct {
     uint32_t id;
     uint8_t command;
     uint8_t action;
+    uint16_t slow_speed_cmps;
+    uint8_t slow_direction;
+    uint32_t slow_duration_ms;
+    uint16_t route_distance_cm;
+    uint8_t ring_target, ring_mode;
+    uint8_t pick_slot, pick_reverse, pick_clockwise;
+    uint16_t ring_step_mm, ring_tolerance_px;
+    float ring_matrix[4];
 } ULogPidTestRequest;
 uint8_t ULog_TakePidTestRequest(ULogPidTestRequest *request);
 void ULog_ReplyPidTest(uint32_t id, const char *status, uint8_t state,
                        uint8_t reason, uint8_t action);
+void ULog_ReplyPidTestSession(uint32_t id, const char *status, uint8_t state,
+                              uint8_t reason, uint8_t action,
+                              uint16_t session, uint32_t started_ms);
 #ifdef ULOG_TEST
 void ULog_TestRx(const char *text);
 #endif

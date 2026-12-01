@@ -1,4 +1,5 @@
 #include "usart.h"
+#include "app_mode.h"
 #include "vision.h"
 #include <assert.h>
 #include <stdio.h>
@@ -12,9 +13,13 @@ static uint8_t s_command;
 static uint8_t s_tx_data[192];
 static uint16_t s_tx_length;
 static uint32_t s_now;
+static unsigned s_aborts;
+int HAL_UART_Abort(UART_HandleTypeDef *uart)
+{ assert(uart == &huart3);++s_aborts;return HAL_OK; }
 static void local_tx(const uint8_t *data, size_t length, void *user)
 { (void)data; (void)length; (void)user; }
 
+static void receive(const char *text);
 static void local_frame(VisionContext *vision, uint16_t sequence,
                         const char *body)
 {
@@ -30,7 +35,8 @@ static void local_frame(VisionContext *vision, uint16_t sequence,
     length = snprintf(frame, sizeof(frame), "@%s*%02X\n", header,
                       (unsigned)checksum);
     assert(length > 0 && (size_t)length < sizeof(frame));
-    for (index = 0U; index < (size_t)length; index++)
+    if (vision==Vision_GetDefault() && vision->tx==NULL) receive(frame);
+    else for (index = 0U; index < (size_t)length; index++)
         Vision_RxByte(vision, (uint8_t)frame[index], s_now);
     Vision_Poll(vision, s_now);
 }
@@ -52,6 +58,7 @@ int HAL_UART_Transmit_IT(UART_HandleTypeDef *uart, uint8_t *byte, uint16_t lengt
 {
     assert(uart == &huart3 && length > 0U && length < sizeof(s_tx_data));
     memcpy(s_tx_data, byte, length);
+    s_tx_data[length]=0U;
     s_tx_length = length;
     s_command = *byte;
     return s_transmit_error;
@@ -139,6 +146,30 @@ int main(void)
     assert(!RaceVision_BeginScan());
     receive(valid);
     assert(!RaceVision_Poll(code));
+#if APP_PID_TEST_ENABLE
+    {
+        VisionContext *v=Vision_GetDefault();
+        s_transmit_error=HAL_OK;
+        /* A previous TX failure must not permanently poison all later sends. */
+        assert(v->tx_fault && Vision_PrepareRing(v));
+        assert(s_aborts==1U && !v->tx_fault && !v->rx_fault);
+        assert(v->phase==VISION_WAIT_IDLE && strstr((char *)s_tx_data,"CANCEL"));
+        HAL_UART_TxCpltCallback(&huart3);
+        local_frame(v,100U,"CANCELLED,RING_ALIGN,2");
+        local_frame(v,101U,"IDLE");
+        assert(v->phase==VISION_IDLE && Vision_StartRingAlign(v,2U,s_now));
+        HAL_UART_TxCpltCallback(&huart3);
+        Vision_RingFail(v,"TEST_STOP");
+        /* ORE stops HAL RX. Preparation must abort/rearm, not just clear flags. */
+        HAL_UART_ErrorCallback(&huart3);
+        assert(v->rx_fault && Vision_PrepareRing(v));
+        assert(s_aborts==2U && !v->rx_fault && v->ready);
+        HAL_UART_TxCpltCallback(&huart3);
+        local_frame(v,102U,"ACK,IDLE");
+        assert(v->phase==VISION_IDLE);
+        puts("PASS: PID_Test native USART3 TX fault recovery, RX abort/rearm and explicit camera idle preparation");
+    }
+#endif
     puts("PASS: UART scan gate, queued/partial stale frames, reset command, IRQ preservation, overflow/error/arming failures");
     return 0;
 }

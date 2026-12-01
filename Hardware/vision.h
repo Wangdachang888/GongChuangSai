@@ -19,6 +19,7 @@
 #define VISION_POS_TIMEOUT_MS        450U
 #define VISION_ACK_TIMEOUT_MS        1600U
 #define VISION_RING_STEP_TIMEOUT_MS  2500U
+#define VISION_RING_ACQUIRE_TIMEOUT_MS 10000U
 #define VISION_RING_TOTAL_TIMEOUT_MS 35000U
 #define VISION_RING_STABLE_MS        180U
 #define VISION_RING_STABLE_COUNT     4U
@@ -76,9 +77,12 @@ typedef struct {
 typedef struct {
     VisionRingState state;
     uint8_t target;
+    uint8_t material; /* Static-colour diagnostic; zero preserves ring protocol. */
     uint16_t session_id;
     uint16_t step_id;
     uint8_t good_count;
+    uint8_t observation_lost;
+    uint8_t arrived_ack;
     uint32_t started_ms;
     uint32_t step_started_ms;
 } VisionRingProtocol;
@@ -149,6 +153,8 @@ int Vision_StartJobTol(VisionContext *vision, unsigned code,
                        unsigned tolerance_x_px, unsigned tolerance_y_px,
                        uint32_t now_ms);
 int Vision_Cancel(VisionContext *vision);
+/* Parked diagnostic preparation; poll until phase becomes IDLE after CANCEL. */
+int Vision_PrepareRing(VisionContext *vision);
 int Vision_Reset(VisionContext *vision);
 int Vision_QueryStatus(VisionContext *vision);
 const VisionPosition *Vision_GetPosition(const VisionContext *vision,
@@ -161,6 +167,7 @@ void Vision_ClearPosition(VisionContext *vision);
 uint8_t Vision_TakeQr(VisionContext *vision, char code[VISION_TASK_CODE_SIZE]);
 
 void Vision_SetStop(VisionContext *vision, VisionStop stop, void *user);
+int Vision_StartMaterialAlign(VisionContext *vision, uint8_t color, uint32_t now_ms);
 int Vision_StartRingAlign(VisionContext *vision, uint8_t target,
                           uint32_t now_ms);
 VisionRingState Vision_GetRingState(const VisionContext *vision);
@@ -175,6 +182,8 @@ uint32_t Vision_RingStepStartedAt(const VisionContext *vision);
 void Vision_RingMarkMoving(VisionContext *vision, uint32_t now_ms);
 uint8_t Vision_RingMarkStepDone(VisionContext *vision, uint32_t now_ms);
 uint8_t Vision_RingMarkStable(VisionContext *vision, uint32_t now_ms);
+/* Request another fresh sample without declaring arrival or moving. */
+uint8_t Vision_RingObserveNext(VisionContext *vision, uint32_t now_ms);
 void Vision_RingClearPosition(VisionContext *vision);
 void Vision_RingFail(VisionContext *vision, const char *reason);
 

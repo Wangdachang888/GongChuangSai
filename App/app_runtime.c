@@ -17,6 +17,8 @@
 #include "tim.h"
 #include "vofa_debug.h"
 #include <math.h>
+#include <stdio.h>
+#include <string.h>
 #if APP_PID_TEST_ENABLE
 #include "app_pid_test.h"
 #include "race_ui.h"
@@ -162,7 +164,7 @@ const char *AppRuntime_PidAccess(const ULogPidRequest *request, ULogPidValues *v
         request->period_ms > 20.0f || request->period_ms != floorf(request->period_ms) ||
         request->integral_max < 0.0f || request->output_max < 1.0f ||
         request->output_max > 1000.0f || request->integral_max > request->output_max ||
-        request->deadzone < 0.0f || request->deadzone > 500.0f ||
+        request->deadzone < 0.0f || request->deadzone > 1000.0f ||
         request->ff_gain < 0.0f || request->ff_gain > 5.0f)) return "RANGE";
     irq_state=__get_PRIMASK(); __disable_irq();
     if (request->write) {
@@ -355,6 +357,40 @@ static uint32_t s_pid_boot, s_pid_frames, s_pid_last_imu;
 static volatile uint32_t s_pid_last_poll;
 static volatile uint8_t s_pid_guard_active, s_pid_cutoff;
 static uint8_t s_pid_capture_closed;
+static uint8_t s_ring_preparing;
+static uint8_t s_ring_camera_prepared;
+static uint32_t s_ring_prepare_id, s_ring_prepare_since;
+
+static void pid_ring_diagnostic(uint32_t id, const char *result)
+{
+    const VisionContext *v=AppPidTest_Ring()->vision;
+    char line[192];
+    int n=snprintf(line,sizeof(line),"#BTLOG,RING_DIAG,%lu,%s,%u,%u,%lu,%lu,%u,%u,%s\n",
+        (unsigned long)id,result,(unsigned)v->ready,(unsigned)v->phase,
+        (unsigned long)v->frames_ok,(unsigned long)v->frames_bad,
+        (unsigned)v->rx_fault,(unsigned)v->tx_fault,
+        v->last_error[0]?v->last_error:"NONE");
+    if (n>0 && n<(int)sizeof(line)) ULog_Printf(line);
+}
+
+static void pid_ring_prepare_poll(uint32_t now)
+{
+    const AppPidTestStatus *st=AppPidTest_Status();
+    VisionContext *v=AppPidTest_Ring()->vision;
+    const char *reply=0;
+    if (!s_ring_preparing) return;
+    if (v->last_error[0]) reply="RING_CAMERA_ERROR";
+    else if (v->ready && !v->rx_fault && !v->tx_fault && v->phase==VISION_IDLE)
+        reply="RING_CONFIGURED";
+    else if ((uint32_t)(now-s_ring_prepare_since)>=2000u)
+        reply="RING_CAMERA_TIMEOUT";
+    if (!reply) return;
+    s_ring_preparing=0u;
+    s_ring_camera_prepared=(uint8_t)!strcmp(reply,"RING_CONFIGURED");
+    ULog_ReplyPidTest(s_ring_prepare_id,reply,(uint8_t)st->state,
+                      (uint8_t)st->reason,st->action);
+    pid_ring_diagnostic(s_ring_prepare_id,reply);
+}
 
 static const char *pid_test_state_name(AppPidTestState state)
 {
@@ -375,12 +411,93 @@ static void pid_test_commands(uint32_t now, uint8_t ready, AppPidTestReason faul
     uint8_t ok = 0u;
     if (!ULog_TakePidTestRequest(&request)) return;
     status = AppPidTest_Status();
+    if (s_ring_preparing) {
+        if (request.command==ULOG_PID_TEST_STOP || request.command==ULOG_PID_TEST_RESET)
+            s_ring_preparing=s_ring_camera_prepared=0u;
+        else if (request.command!=ULOG_PID_TEST_STATUS) {
+            ULog_ReplyPidTest(request.id,"BUSY",(uint8_t)status->state,
+                              (uint8_t)status->reason,status->action);
+            return;
+        }
+    }
     if (request.command == ULOG_PID_TEST_STATUS) {
         ULog_ReplyPidTest(request.id, pid_test_state_name(status->state),
                           (uint8_t)status->state, (uint8_t)status->reason, status->action);
         return;
     }
+    if (request.command == ULOG_PID_TEST_PICK_CONFIG) {
+        ok = fault == PID_TEST_REASON_NONE && status->state == PID_TEST_IDLE &&
+            pid_reset_stationary() &&
+            AppPidTest_ConfigurePick(request.pick_slot,request.pick_reverse,request.pick_clockwise);
+        ULog_ReplyPidTest(request.id,ok ? "PICK_CONFIGURED" : "REJECTED",
+            (uint8_t)status->state,(uint8_t)status->reason,status->action);
+        return;
+    }
+    if (request.command == ULOG_PID_TEST_CONFIG) {
+        /* Configuration is stationary and does not require the high-rate
+         * burst to be armed yet.  The motion command still requires the full
+         * capture/parking gate below. */
+        ok = fault == PID_TEST_REASON_NONE &&
+             AppPidTest_Status()->state == PID_TEST_IDLE &&
+             AppPidTest_ConfigureSlow(request.slow_speed_cmps,
+                                      request.slow_direction, request.slow_duration_ms);
+        status = AppPidTest_Status();
+        ULog_ReplyPidTest(request.id, ok ? "CONFIGURED" : "REJECTED",
+                          (uint8_t)status->state, (uint8_t)status->reason,
+                          status->action);
+        return;
+    }
+    if (request.command == ULOG_PID_TEST_ROUTE_CONFIG) {
+        ok = fault == PID_TEST_REASON_NONE &&
+             AppPidTest_Status()->state == PID_TEST_IDLE &&
+             AppPidTest_ConfigureRoute(request.slow_speed_cmps,
+                                       request.slow_direction,
+                                       request.route_distance_cm,
+                                       request.slow_duration_ms);
+        status = AppPidTest_Status();
+        ULog_ReplyPidTest(request.id, ok ? "ROUTE_CONFIGURED" : "REJECTED",
+                          (uint8_t)status->state, (uint8_t)status->reason,
+                          status->action);
+        return;
+    }
+    if (request.command == ULOG_PID_TEST_RING_CONFIG || request.command == ULOG_PID_TEST_RING_CAL ||
+        request.command == ULOG_PID_TEST_MATERIAL_CONFIG || request.command == ULOG_PID_TEST_MATERIAL_CAL) {
+        uint8_t material=(uint8_t)(request.command==ULOG_PID_TEST_MATERIAL_CONFIG ||
+                                  request.command==ULOG_PID_TEST_MATERIAL_CAL);
+        uint8_t cal=(uint8_t)(request.command==ULOG_PID_TEST_RING_CAL ||
+                             request.command==ULOG_PID_TEST_MATERIAL_CAL);
+        uint8_t switching=(uint8_t)(AppPidTest_Ring()->material!=material);
+        ok = fault == PID_TEST_REASON_NONE && status->state == PID_TEST_IDLE;
+        if (ok && cal) ok=material ? AppPidTest_CalibrateMaterial(request.ring_matrix) :
+                                    AppPidTest_CalibrateRing(request.ring_matrix);
+        else if (ok) ok=material ?
+            AppPidTest_ConfigureMaterial(request.ring_target,request.ring_mode,request.slow_speed_cmps,
+                request.ring_step_mm,request.ring_tolerance_px,request.slow_duration_ms) :
+            AppPidTest_ConfigureRing(request.ring_target,request.ring_mode,request.slow_speed_cmps,
+                request.ring_step_mm,request.ring_tolerance_px,request.slow_duration_ms);
+        if (ok && (!cal || switching)) {
+            s_ring_camera_prepared=0u;
+            s_ring_preparing=0u;
+        }
+        if (ok && !cal) {
+            s_ring_camera_prepared=0u;
+            /* Confirm the actual camera is idle before acknowledging config.
+             * Do not send ALIGN merely because USART3 RX was armed. */
+            if (!Vision_PrepareRing(AppPidTest_Ring()->vision)) {
+                ULog_ReplyPidTest(request.id,"RING_UART_ERROR",(uint8_t)status->state,0u,status->action);
+                pid_ring_diagnostic(request.id,"RING_UART_ERROR");
+            } else {
+                s_ring_preparing=1u;s_ring_prepare_id=request.id;s_ring_prepare_since=now;
+            }
+            return;
+        }
+        ULog_ReplyPidTest(request.id,ok ? (cal ?
+            "RING_CALIBRATED" : "RING_CONFIGURED") : "REJECTED",
+            (uint8_t)status->state,(uint8_t)status->reason,status->action);
+        return;
+    }
     if (request.command == ULOG_PID_TEST_STOP) {
+        s_ring_camera_prepared=0u;
         if (status->state == PID_TEST_RUNNING) {
             AppPidTest_Stop(PID_TEST_REASON_MANUAL);
             ok = 1u;
@@ -391,28 +508,89 @@ static void pid_test_commands(uint32_t now, uint8_t ready, AppPidTestReason faul
         return;
     }
     if (request.command == ULOG_PID_TEST_RESET) {
-        uint8_t safe = fault == PID_TEST_REASON_NONE && app_imu_bias_ready() &&
-              s_pid_reset_idle_seen && (uint32_t)(now - s_pid_reset_idle_since) >= 500u &&
-              AppPidTest_Status()->state != PID_TEST_RUNNING;
+        s_ring_camera_prepared=0u;
+        const char *reply = "READY";
+        if (AppPidTest_Status()->state == PID_TEST_RUNNING) reply = "NOT_READY_RUNNING";
+        else if (fault == PID_TEST_REASON_IMU) reply = "NOT_READY_IMU";
+        else if (fault != PID_TEST_REASON_NONE) reply = "NOT_READY_FAULT";
+        else if (!app_imu_bias_ready()) reply = "NOT_READY_IMU_BIAS";
+        else if (!pid_reset_stationary()) reply = "NOT_READY_NOT_STATIONARY";
+        else if (!s_pid_reset_idle_seen || (uint32_t)(now-s_pid_reset_idle_since)<500u)
+            reply = "NOT_READY_PARK_500MS";
         /* RESET is idempotent in initial IDLE and reopens the logger after a
          * completed session. Otherwise ULog_Stop() stays latched forever. */
-        ok = safe && (AppPidTest_Status()->state == PID_TEST_IDLE || AppPidTest_Rearm()) &&
+        ok = !strcmp(reply,"READY") && (AppPidTest_Status()->state == PID_TEST_IDLE || AppPidTest_Rearm()) &&
              ULog_Rearm();
+        if (!ok && !strcmp(reply,"READY")) reply = "NOT_READY_REARM";
         status = AppPidTest_Status();
-        ULog_ReplyPidTest(request.id, ok ? "READY" : "NOT_READY",
+        ULog_ReplyPidTest(request.id, reply,
                           (uint8_t)status->state, (uint8_t)status->reason, status->action);
         return;
     }
     if (request.command == ULOG_PID_TEST_RUN) {
-        if (!ready || !ULog_PidBurstActive() || !AppPidTest_SelectAction(request.action)) {
-            ULog_ReplyPidTest(request.id, "REJECTED", (uint8_t)status->state,
+        uint8_t route_ready = fault == PID_TEST_REASON_NONE &&
+            app_imu_bias_ready() && (uint32_t)(now - s_pid_boot) >= RACE_WARMUP_MS &&
+            AppPidTest_Status()->state == PID_TEST_IDLE && pid_edit_stationary() &&
+            s_pid_idle_seen && (uint32_t)(now - s_pid_idle_since) >= 500u &&
+            ULog_IsRecording();
+        /* RESET already requires 500 ms of real zero-output/low-speed rest.
+         * Reuse that physical observation for ring tests after CANCEL/FAULT;
+         * the PID edit timer intentionally excludes those terminal states. */
+        if (request.action == PID_TEST_ACTION_RING || request.action == PID_TEST_ACTION_PICK)
+            route_ready = fault == PID_TEST_REASON_NONE && app_imu_bias_ready() &&
+                (uint32_t)(now-s_pid_boot)>=RACE_WARMUP_MS && status->state==PID_TEST_IDLE &&
+                pid_reset_stationary() && s_pid_reset_idle_seen &&
+                (uint32_t)(now-s_pid_reset_idle_since)>=500u && ULog_IsRecording();
+        uint8_t action_ready = (request.action == PID_TEST_ACTION_ROUTE || request.action == PID_TEST_ACTION_RING || request.action == PID_TEST_ACTION_PICK) ? route_ready :
+            (ready && ULog_PidBurstActive());
+        if (!action_ready || !AppPidTest_SelectAction(request.action)) {
+            const char *reply="REJECTED";
+            if (request.action==PID_TEST_ACTION_RING) {
+                if (fault==PID_TEST_REASON_IMU) reply="NOT_READY_IMU";
+                else if (fault!=PID_TEST_REASON_NONE) reply="NOT_READY_FAULT";
+                else if (!app_imu_bias_ready()) reply="NOT_READY_IMU_BIAS";
+                else if ((uint32_t)(now-s_pid_boot)<RACE_WARMUP_MS) reply="NOT_READY_WARMUP";
+                else if (status->state!=PID_TEST_IDLE) reply="NOT_READY_RUNNING";
+                else if (!pid_reset_stationary()) reply="NOT_READY_NOT_STATIONARY";
+                else if (!ULog_IsRecording()) reply="NOT_READY_LOGGER";
+                else reply="NOT_READY_PARK_500MS";
+                pid_ring_diagnostic(request.id,reply);
+            }
+            ULog_ReplyPidTest(request.id, reply, (uint8_t)status->state,
                               (uint8_t)status->reason, status->action);
             return;
         }
+        /* Route tests use the ordinary ULog43 stream.  A stale high-rate
+         * session must be released before starting the route, otherwise
+         * ULog_Poll intentionally suppresses ULog43 while the burst flag is
+         * active.  Production live-only mode has no parked upload to drain. */
+        if ((request.action == PID_TEST_ACTION_ROUTE || request.action == PID_TEST_ACTION_RING || request.action == PID_TEST_ACTION_PICK) && ULog_PidBurstActive())
+            ULog_PidBurstStop();
+        if (request.action == PID_TEST_ACTION_RING) {
+            const AppRingAlign *ring=AppPidTest_Ring();
+            const char *error=0;
+            if (!s_ring_camera_prepared) error="RING_CAMERA_NOT_PREPARED";
+            else if (!ring->vision->ready || ring->vision->phase != VISION_IDLE)
+                error="RING_VISION_NOT_IDLE";
+            else if (ring->mode != RING_ALIGN_OBSERVE && !ring->calibration_valid)
+                error="RING_CALIBRATION_REQUIRED";
+            else if (ring->mode != RING_ALIGN_OBSERVE &&
+                (chassis.pid_x.kp <= 0.0f || chassis.pid_y.kp <= 0.0f)) error="RING_OUTER_PID_REQUIRED";
+            if (error) {
+                if (!strcmp(error,"RING_VISION_NOT_IDLE")) (void)Vision_Cancel(ring->vision);
+                ULog_ReplyPidTest(request.id,error,(uint8_t)status->state,0u,status->action);
+                return;
+            }
+        }
         ok = AppPidTest_Start(now);
+        if (request.action==PID_TEST_ACTION_RING) s_ring_camera_prepared=0u;
         if (ok) s_pid_capture_closed = 0u;
         status = AppPidTest_Status();
-        ULog_ReplyPidTest(request.id, ok ? "STARTED" : "REJECTED",
+        if (ok && request.action==PID_TEST_ACTION_RING)
+            ULog_ReplyPidTestSession(request.id,"STARTED",(uint8_t)status->state,
+                (uint8_t)status->reason,status->action,
+                Vision_RingSession(AppPidTest_Ring()->vision),status->started_ms);
+        else ULog_ReplyPidTest(request.id, ok ? "STARTED" : "REJECTED",
                           (uint8_t)status->state, (uint8_t)status->reason, status->action);
     }
 }
@@ -426,6 +604,7 @@ static void pid_test_poll(void)
     Motor_t *motors[4] = {&motor_left_front, &motor_right_front,
                          &motor_left_back, &motor_right_back};
     unsigned i;
+    Vision_Poll(Vision_GetDefault(),now);
     pid_reset_observe();
     if (frames != s_pid_frames) { s_pid_frames = frames; s_pid_last_imu = now; }
     if (!app_imu_ok() || frames == 0u ||
@@ -441,7 +620,10 @@ static void pid_test_poll(void)
      * terminates, the live stream is already archived by the browser and the
      * optional parking upload may be disabled; that must not block TEST_RESET. */
     if (AppPidTest_Status()->state == PID_TEST_RUNNING &&
-        (!ULog_IsRecording() || !ULog_PidBurstActive())) fault = PID_TEST_REASON_CAPTURE;
+        (!ULog_IsRecording() ||
+         (AppPidTest_Status()->action != PID_TEST_ACTION_ROUTE &&
+          AppPidTest_Status()->action != PID_TEST_ACTION_RING &&
+          AppPidTest_Status()->action != PID_TEST_ACTION_PICK && !ULog_PidBurstActive()))) fault = PID_TEST_REASON_CAPTURE;
     if (s_pid_cutoff) fault = PID_TEST_REASON_LOOP;
     ready = fault == PID_TEST_REASON_NONE && app_imu_bias_ready() &&
         (uint32_t)(now - s_pid_boot) >= RACE_WARMUP_MS &&
@@ -449,6 +631,7 @@ static void pid_test_poll(void)
         s_pid_idle_seen && (uint32_t)(now - s_pid_idle_since) >= 500u &&
         ULog_IsRecording() && ULog_PidBurstActive();
     pid_test_commands(now, ready, fault);
+    pid_ring_prepare_poll(now);
     /* A command may have selected an action or rearmed the state. Re-evaluate
      * the physical start path below; no command ever runs from the IRQ. */
     ready = fault == PID_TEST_REASON_NONE && app_imu_bias_ready() &&
@@ -463,6 +646,42 @@ static void pid_test_poll(void)
     /* Recheck readiness at release: an earlier valid press is not a lease. */
     if ((event & RACE_INPUT_SHORT_RELEASE) && ready) (void)AppPidTest_Start(now);
     AppPidTest_Poll(now, fault);
+    if (AppPidTest_Status()->action == PID_TEST_ACTION_PICK && ULog_IsRecording()) {
+        static uint32_t pick_last_ms;
+        static uint8_t pick_last_state=255u;
+        const PickFsm *p=AppPidTest_Pick();
+        if (p->state!=pick_last_state || (uint32_t)(now-pick_last_ms)>=100u) {
+            char line[96];
+            int n=snprintf(line,sizeof(line),"#BTLOG,PICK,%lu,%u,%u,%u,%u\n",
+                (unsigned long)now,(unsigned)AppPidTest_Status()->state,
+                (unsigned)p->state,(unsigned)p->error,(unsigned)p->slot);
+            if (n>0 && n<(int)sizeof(line)) ULog_Printf(line);
+            pick_last_ms=now;pick_last_state=(uint8_t)p->state;
+        }
+    }
+    if (AppPidTest_Status()->action == PID_TEST_ACTION_RING &&
+        AppPidTest_Status()->state != PID_TEST_IDLE && ULog_IsRecording()) {
+        static uint32_t last_ms;
+        static uint8_t last_state=255u;
+        const AppRingAlign *r=AppPidTest_Ring();
+        const VisionPosition *p=&r->observed;
+        const AppPidTestStatus *st=AppPidTest_Status();
+        if (st->state != last_state || (uint32_t)(now-last_ms)>=100u) {
+            char line[240];
+            int written;
+            uint32_t age=p->valid ? now-p->time_ms : 0u;
+            written=snprintf(line,sizeof(line),"#BTLOG,%s,%lu,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%lu,%d,%d,%u,%u,%u,%s\n",
+                r->material ? "MATERIAL_STATIC" : "RING",(unsigned long)now,(unsigned)st->state,(unsigned)st->reason,
+                (unsigned)Vision_RingTarget(r->vision),(unsigned)r->mode,
+                (unsigned)Vision_GetRingState(r->vision),(unsigned)Vision_RingSession(r->vision),
+                (unsigned)Vision_RingStep(r->vision),(unsigned)r->total_corrections,
+                (unsigned)r->calibration_valid,(unsigned)(p->valid && age<=VISION_POS_TIMEOUT_MS),
+                (unsigned long)age,(int)p->dx,(int)p->dy,(unsigned)p->cx,(unsigned)p->cy,
+                (unsigned)r->vision->ring.good_count,r->vision->last_error[0]?r->vision->last_error:"NONE");
+            if (written>0 && written<(int)sizeof(line)) ULog_Printf(line);
+            last_ms=now;last_state=(uint8_t)st->state;
+        }
+    }
     if (AppPidTest_Status()->state != PID_TEST_IDLE &&
         AppPidTest_Status()->state != PID_TEST_RUNNING &&
         !s_pid_capture_closed && ULog_PidBurstActive()) {
@@ -560,8 +779,14 @@ void AppRuntime_Init(void)
     update_chassis_imu_snapshot();
 #if APP_PID_TEST_ENABLE
     ULog_Init();
-    Mecanum_SetSpeedLimit(&chassis, RACE_MOVE_SPEED_MPS, RACE_TURN_SPEED_RADPS);
+    /* PID_Test has its own 1..200 cm/s command range.  Do not inherit the
+     * competition travel limit (RACE_MOVE_SPEED_MPS = 0.20 m/s), otherwise a
+     * 200 cm/s test command is silently clipped to 20 cm/s before inverse
+     * kinematics.  This branch is compiled only for the isolated test build;
+     * the race build keeps the original competition limit. */
+    Mecanum_SetSpeedLimit(&chassis, 2.0f, RACE_TURN_SPEED_RADPS);
     AppPidTest_Init(&chassis);
+    (void)Vision_UartInit(Vision_GetDefault());
     s_pid_boot = s_pid_last_poll = s_pid_last_imu = HAL_GetTick();
     s_pid_frames = app_imu_frames();
     RaceInput_Init(&s_pid_key, s_pid_boot);
@@ -640,15 +865,38 @@ uint8_t AppRuntime_ControlTick(void)
 #endif
 }
 
+#if APP_PID_TEST_ENABLE
+/* A stopped experiment must not restart its speed controller while coasting.
+ * Use the existing zero-PWM measurement path, preserving encoder feedback.
+ * The override is cleared within this ISR before any subsequent motion tick. */
+static void pid_test_motor_tick(Motor_t *motor)
+{
+    uint8_t stopped = AppPidTest_Status()->state != PID_TEST_RUNNING ||
+        AppPidTest_Status()->action == PID_TEST_ACTION_PICK ||
+        (AppPidTest_Status()->action == PID_TEST_ACTION_RING &&
+         AppPidTest_Ring()->mode == RING_ALIGN_OBSERVE);
+    if (stopped) Motor_SetOpenLoopOutput(motor, 0.0f);
+    Motor_Update(motor, 0.001f);
+    if (stopped) Motor_ClearOpenLoop(motor);
+}
+#endif
+
 void AppRuntime_MotorTick(void)
 {
 #if (ULOG_ENABLE != 0) && (ULOG_PID_BURST_ENABLE != 0)
     ULogPidSample sample;
 #endif
+#if APP_PID_TEST_ENABLE
+    pid_test_motor_tick(&motor_left_front);
+    pid_test_motor_tick(&motor_right_front);
+    pid_test_motor_tick(&motor_left_back);
+    pid_test_motor_tick(&motor_right_back);
+#else
     Motor_Update(&motor_left_front, 0.001f);
     Motor_Update(&motor_right_front, 0.001f);
     Motor_Update(&motor_left_back, 0.001f);
     Motor_Update(&motor_right_back, 0.001f);
+#endif
 #if (ULOG_ENABLE != 0) && (ULOG_PID_BURST_ENABLE != 0)
     if (ULog_PidBurstActive()) {
         sample.timestamp_ms = HAL_GetTick();
@@ -664,6 +912,12 @@ void AppRuntime_MotorTick(void)
         sample.rr_target = motor_right_back.target_speed;
         sample.rr_actual = motor_right_back.actual_speed;
         sample.rr_output = motor_right_back.output;
+        sample.fl_i_out = motor_left_front.ki * motor_left_front.integral;
+        sample.fr_i_out = motor_right_front.ki * motor_right_front.integral;
+        sample.rl_i_out = motor_left_back.ki * motor_left_back.integral;
+        sample.rr_i_out = motor_right_back.ki * motor_right_back.integral;
+        sample.driver_voltage = Vbat_GetDriverVoltage();
+        sample.board_voltage = Vbat_GetBoardVoltage();
         ULog_PidBurstSampleIsr(&sample);
     }
 #endif

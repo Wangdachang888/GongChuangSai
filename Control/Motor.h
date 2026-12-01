@@ -58,6 +58,9 @@ typedef struct {
     float ff_gain;
     float deadzone;
     float ff_min_speed;
+    /* PID_Test-only open-loop PWM override; zero when disabled. */
+    float open_loop_output;
+    uint8_t open_loop_enabled;
 } Motor_t;
 
 /* º¯ÊýÉùÃ÷ */
@@ -80,6 +83,9 @@ const MotorControlInfo *Motor_GetControlInfo(void);
 void Motor_SetTargetSpeed(Motor_t *motor, float target_speed);
 void Motor_Update(Motor_t *motor, float dt);
 void Motor_Stop(Motor_t *motor);
+/* Diagnostic-only direct output. The normal speed PID remains unchanged when disabled. */
+void Motor_SetOpenLoopOutput(Motor_t *motor, float output);
+void Motor_ClearOpenLoop(Motor_t *motor);
 float Motor_GetSpeed(Motor_t *motor);
 
 /* Called only by encoder CH1 EXTI handlers; no floating point. */

@@ -86,6 +86,8 @@ function parsePidBurstCsv(text) {
     if(line.startsWith('#BTLOG,PID,'))line=line.slice('#BTLOG,PID,'.length);
     else if(line[0]==='#'||line.startsWith('//')){comments.push(line);continue;}
     const parts=line.split(',').map(x=>x.trim());
+    // Recover earlier exports that announced voltage columns but omitted them.
+    if(header?.length===15&&parts.length===13&&header.slice(-2).join(',')==='driver_voltage,board_voltage')parts.push('','');
     if(!header){if(parts.some(x=>/[a-zA-Z_]/.test(x))){header=parts;continue;}skipped++;continue;}
     if(parts.length!==header.length){skipped++;continue;}
     const row=header.map((_,i)=>{const x=parts[i]||'';return !x||/^(nan|null)$/i.test(x)?NaN:Number(x);});
@@ -101,7 +103,7 @@ function parsePidBurstCsv(text) {
     fields[w+'_output']=find([`${w}_output`,`${w}_control`,`${w}_cmd`,`${w}_command`,`${w}_pwm`,`${w}_u`]);
     fields[w+'_error']=find([`${w}_error`,`${w}_err`,`error_${w}`]);
   }
-  fields.vin=find(['vin','battery_v','voltage','bus_voltage']);fields.flags=find(['flags','status','state']);
+  fields.driver_voltage=find(['driver_voltage','vin','battery_v','voltage','bus_voltage']);fields.board_voltage=find(['board_voltage']);fields.vin=fields.driver_voltage;for(const w of WHEELS)fields[w+'_i_out']=find([w+'_i_out',w+'_integral_output','i_out_'+w]);fields.flags=find(['flags','status','state']);
   if(!WHEELS.some(w=>fields[w+'_target']!==null&&fields[w+'_actual']!==null))throw new Error('PID Burst CSV 至少需要一组 *_target 和 *_actual 字段。');
   return {header,names,rows,fields,comments,skipped,totalLines:lines.length};
 }
@@ -196,9 +198,10 @@ function pidControllerStep(state,r,y,params,control){
   const ff=sign?r*control.ffGain+sign*control.deadzone:0,p=params.kp*e,d=params.kd*(e-state.previousError)/h,pre=ff+p+d;
   state.previousError=e;
   if(pre<control.outputMax&&pre> -control.outputMax)state.integral=clamp(state.integral+e*h,-control.integralMax,control.integralMax);
-  state.kick=sign&&Math.abs(y)<control.stuckRatio*Math.abs(r)?Math.min(control.kickMax,state.kick+control.kickStep):state.kick*.97;
-  if(state.kick<1)state.kick=0;
-  let next=pre+params.ki*state.integral+sign*state.kick;if(sign&&next*sign<0)next=0;
+  /* Firmware KICK is intentionally disabled while deadzone compensation is
+   * being calibrated. Keep the field at zero for controller parity. */
+  state.kick=0;
+  let next=pre+params.ki*state.integral;
   const limited=clamp(next,-control.outputMax,control.outputMax);
   state.output+=clamp(limited-state.output,-control.slew,control.slew);
   return {ff,p,d,pre,integral:state.integral,kick:state.kick,limited,output:state.output};
@@ -472,7 +475,10 @@ async function connectDeepSeek() {
 }function renderPidBurst(){
   const box=$('pid-burst-metrics'),cand=$('pid-burst-candidates'),status=$('pid-burst-status'),ai=$('pid-ai-advice');if(!box||!cand||!status)return;
   pidOnline.candidates=[];pidOnline.candidateAxis=null;if($('pid-deepseek-advice'))$('pid-deepseek-advice').innerHTML='';
-  const state=S.pidBurst;if(!state){pidPlotState=null;drawPidModelTrace();renderPidFrequency(null);status.textContent='尚未导入高频 PID CSV。';box.innerHTML='<div class="pid-burst-empty">请导入带字段名的 PID CSV。</div>';cand.innerHTML='';if(ai)ai.innerHTML='导入数据后生成证据分析。';return;}
+  const state=S.pidBurst;
+  const vd=state?.data,vt=vd?.fields.time,volts=vd?vd.rows.map(r=>[burstNumber(r,vt),burstNumber(r,vd.fields.driver_voltage),burstNumber(r,vd.fields.board_voltage)]).filter(v=>finite(v[0])&&(finite(v[1])||finite(v[2]))):[];
+  drawPidVoltageChart('pid-analysis-voltage',volts);
+  if(!state){pidPlotState=null;drawPidModelTrace();renderPidFrequency(null);status.textContent='尚未导入高频 PID CSV。';box.innerHTML='<div class="pid-burst-empty">请导入带字段名的 PID CSV。</div>';cand.innerHTML='';if(ai)ai.innerHTML='导入数据后生成证据分析。';return;}
   const a=state.analysis,q=a.quality;status.textContent=`已加载 ${state.name}：${a.rows} 帧，时长 ${fmt(a.times.at(-1)-a.times[0],2)} s，实测 ${fmt(q.measuredRate,1)} Hz。跳帧 ${q.gaps}，乱序/重复 ${q.nonMonotonic}，缺失时间 ${q.missing}，抖动 ${q.jitter}。${q.nonMonotonic?'跨复位时序无效，显示时间仅用于查看字段，不能用于响应/频率分析。':''}`;
   box.innerHTML=WHEELS.map(w=>{const m=a.wheels[w];return `<div class="pid-burst-wheel"><h3 style="color:${COLORS[w]}">${NAMES[w]}</h3><table>${tableRows([['有效样本',m.n],['IAE',fmt(m.iae,4)],['ISE',fmt(m.ise,4)],['归一化跟踪误差',fmt(m.trackingRatio*100,1)+' %'],['本轮实测表现',m.performanceScore===null?'不可计算':m.performanceScore+'/100'],['阶跃超调',finite(m.overshootPct)?fmt(m.overshootPct,1)+' %':'无有效平台阶跃'],['稳定时间',finite(m.settlingTime)?fmt(m.settlingTime,3)+' s':'无平台或未稳定'],['平台尾段误差',fmt(m.steadyError,3)],['输出饱和占比',finite(m.saturationRatio)?fmt(m.saturationRatio*100,1)+' %':'未记录']])}</table></div>`;}).join('');
   const context=pidAnalysisContext(),base=context.base,result=buildAiPidAdvice(context.analysis,base,{control:context.known?context.used:null,validation:pidValidation?.analysis});
@@ -521,6 +527,7 @@ function loadPidBurst(text,name='pid_burst.csv') {const data=parsePidBurstCsv(te
 
 const PID_AXES=['FL','FR','RL','RR','X','Y','TH'];
 const PID_MOTOR_AXES=PID_AXES.slice(0,4);
+const PID_OUTER_AXES=['X','Y','TH'];
 const PID_VALUE_KEYS=['kp','ki','kd','integralMax','outputMax','periodMs','ffGain','deadzone','ffMinSpeed','ramp','slew','lpf','kickStep','kickMax','stuckRatio'];
 const pidOnline={current:{},revision:null,pending:null,nextId:Date.now()%1000000000,busy:false,previous:{},saved:{},candidates:[],candidateAxis:null};
 function decodePidParam(line){
@@ -555,7 +562,7 @@ function renderPidParams(){
   const selected=pidOnline.current[$('pid-param-axis').value];
   $('pid-param-context').textContent=selected?'当前只读配置：周期 '+selected.periodMs+' ms；前馈增益 '+selected.ffGain+'，死区 '+selected.deadzone+'，前馈速度阈值 '+selected.ffMinSpeed+'，目标斜坡 '+selected.ramp+'，输出变化限幅 '+selected.slew+'，测速低通 '+selected.lpf+'，kick '+selected.kickStep+'/'+selected.kickMax+'。':'';
   $('pid-param-write').disabled=pidOnline.busy;$('pid-param-read').disabled=pidOnline.busy;
-  for(const id of ['pid-param-axis','pid-param-kp','pid-param-ki','pid-param-kd','pid-param-period','pid-param-integral-max','pid-param-output-max','pid-param-deadzone','pid-param-ff-gain','pid-param-rollback','pid-param-restore','pid-motors-fill','pid-motors-current','pid-motors-saved','pid-motors-previous','pid-motors-write',...['kp','ki','kd','period','integral-max','output-max','deadzone','ff-gain'].map(k=>'pid-motors-'+k),...PID_MOTOR_AXES.flatMap(axis=>['kp','ki','kd'].map(k=>'pid-motor-'+axis+'-'+k))])$(id).disabled=pidOnline.busy;
+  for(const id of ['pid-param-axis','pid-param-kp','pid-param-ki','pid-param-kd','pid-param-period','pid-param-integral-max','pid-param-output-max','pid-param-deadzone','pid-param-ff-gain','pid-param-rollback','pid-param-restore','pid-motors-fill','pid-motors-current','pid-motors-saved','pid-motors-previous','pid-motors-write','pid-motors-config-fill','pid-motors-config-write','pid-outer-read','pid-outer-zero','pid-outer-write',...['kp','ki','kd','period','integral-max','output-max','deadzone','ff-gain'].map(k=>'pid-motors-'+k),...PID_MOTOR_AXES.flatMap(axis=>['kp','ki','kd'].map(k=>'pid-motor-'+axis+'-'+k)),...PID_OUTER_AXES.flatMap(axis=>['kp','ki','kd'].map(k=>'pid-outer-'+axis+'-'+k))])$(id).disabled=pidOnline.busy;
 }
 function fillPidParamForm(p){if(!p)return;for(const k of ['kp','ki','kd'])$('pid-param-'+k).value=String(p[k]); if(PID_AXES.indexOf(p.axis)<4){ for(const [id,k] of [['pid-param-period','periodMs'],['pid-param-integral-max','integralMax'],['pid-param-output-max','outputMax'],['pid-param-deadzone','deadzone'],['pid-param-ff-gain','ffGain']]) if($(id)) $(id).value=String(p[k]); }}
 function selectPidParamAxis(){const axis=$('pid-param-axis').value;fillPidParamForm(pidOnline.current[axis]);renderPidParams();if(S.pidBurst)renderPidBurst();}
@@ -571,6 +578,7 @@ function pidExchange(operation,axis,values,revision){
   });
 }
 async function withPidOnlineWork(work){
+  if(ringLive.busy){notify('圆环启动正在等待车辆应答，请稍后读写参数；仍可立即停车。',true);return null;}
   if(pidOnline.busy)return;pidOnline.busy=true;renderPidParams();
   try{return await work();}catch(e){$('pid-param-status').textContent='操作未确认：'+e.message;notify('在线 PID：'+e.message,true);return null;}
   finally{pidOnline.busy=false;renderPidParams();}
@@ -596,6 +604,31 @@ function writeVehiclePid(){return withPidOnlineWork(async()=>{
   $('pid-param-status').textContent=axis+' 已写入并读回确认：Kp '+verified.kp+' / Ki '+verified.ki+' / Kd '+verified.kd+'，版本 '+verified.revision+'。仅当前 RAM 生效；其他通道不变。';
   return verified;
 });}
+function outerPidValuesFromForms(){
+  return Object.fromEntries(PID_OUTER_AXES.map(axis=>[axis,Object.fromEntries(['kp','ki','kd'].map(k=>[k,Number($('pid-outer-'+axis+'-'+k)?.value)]))]));
+}
+function validateOuterPid(axis,p){return PID_OUTER_AXES.includes(axis)&&['kp','ki','kd'].every(k=>finite(p[k])&&p[k]>=0)&&p.kp<=20&&p.ki<=5&&p.kd<=3;}
+function fillOuterPidForms(values){
+  for(const axis of PID_OUTER_AXES){const p=values[axis];if(!p)continue;for(const k of ['kp','ki','kd'])$('pid-outer-'+axis+'-'+k).value=String(p[k]);$('pid-outer-'+axis+'-status').textContent='已读取 · 版本 '+p.revision;}
+}
+function outerPidStatus(axis,text){const el=$('pid-outer-'+axis+'-status');if(el)el.textContent=text;}
+async function readOuterPids(){return withPidOnlineWork(async()=>{
+  $('pid-param-status').textContent='正在读取 X/Y/TH 三组位置外环…';let revision=null;
+  for(const axis of PID_OUTER_AXES){const p=await pidExchange('GET',axis);if(revision!==null&&p.revision!==revision)throw new Error('读取外环期间参数版本变化，请重新读取。');revision=p.revision;}
+  fillOuterPidForms(pidOnline.current);$('pid-param-status').textContent='已读取 X/Y/TH 外环实际参数，版本 '+revision+'。';return pidOnline.current;
+});}
+async function writeOuterPids(zero=false){return withPidOnlineWork(async()=>{
+  const requested=zero?Object.fromEntries(PID_OUTER_AXES.map(axis=>[axis,{kp:0,ki:0,kd:0}])):outerPidValuesFromForms();
+  const invalid=PID_OUTER_AXES.filter(axis=>!validateOuterPid(axis,requested[axis]));
+  if(invalid.length)throw new Error(invalid.join('/')+' 外环参数无效；Kp 0…20、Ki 0…5、Kd 0…3。');
+  const before={};let revision=null;const done=[];
+  $('pid-param-status').textContent=(zero?'正在清零':'正在写入')+' X/Y/TH 外环，先检查停车许可…';
+  try{
+    for(const axis of PID_OUTER_AXES){const p=await pidExchange('GET',axis);before[axis]=p;outerPidStatus(axis,'预检停车许可…');if(!p.editable)throw new Error(axis+' 不允许写入；请停止动作并停车至少 500 ms。');if(revision!==null&&p.revision!==revision)throw new Error('外环预检期间参数版本变化，请重新读取。');revision=p.revision;}
+    for(const axis of PID_OUTER_AXES){outerPidStatus(axis,'正在写入 / 等待读回');const applied=await pidExchange('SET',axis,requested[axis],revision);const verified=await pidExchange('GET',axis);if(applied.revision!==verified.revision||!pidGainsMatch(verified,requested[axis]))throw new Error(axis+' 外环读回值或版本不匹配。');revision=verified.revision;done.push(axis);pidOnline.previous[axis]=before[axis];pidOnline.saved[axis]={kp:verified.kp,ki:verified.ki,kd:verified.kd};outerPidStatus(axis,(zero?'已清零':'已写入')+' · 版本 '+revision);}
+    savePidPreset();fillOuterPidForms(pidOnline.current);$('pid-param-status').textContent=(zero?'X/Y/TH 外环已全部清零':'X/Y/TH 外环已全部写入')+'并逐组读回确认，版本 '+revision+'；仅当前 RAM 生效。';return pidOnline.current;
+  }catch(e){for(const axis of PID_OUTER_AXES)outerPidStatus(axis,done.includes(axis)?'已写入，整组中止':'未完成');pidOnline.current={};pidOnline.revision=null;throw new Error('外环操作中止：'+e.message+(done.length?'；此前已确认 '+done.join('/'):'。'))}
+});}
 function onlineConfigFromForm(prefix='pid-param-'){
   const ids=[['periodMs','period'],['integralMax','integral-max'],['outputMax','output-max'],['deadzone','deadzone'],['ffGain','ff-gain']];
   return Object.fromEntries(ids.map(([k,id])=>[k,Number($(prefix+id)?.value)]));
@@ -603,12 +636,12 @@ function onlineConfigFromForm(prefix='pid-param-'){
 function validateOnlineConfig(axis,p){
   return PID_AXES.indexOf(axis)<4 && Number.isInteger(p.periodMs) && p.periodMs>=1 && p.periodMs<=20 &&
     [p.integralMax,p.outputMax,p.deadzone,p.ffGain].every(Number.isFinite) && p.integralMax>=0 &&
-    p.outputMax>=1 && p.outputMax<=1000 && p.integralMax<=p.outputMax && p.deadzone>=0 && p.deadzone<=500 && p.ffGain>=0 && p.ffGain<=5;
+    p.outputMax>=1 && p.outputMax<=1000 && p.integralMax<=p.outputMax && p.deadzone>=0 && p.deadzone<=1000 && p.ffGain>=0 && p.ffGain<=5;
 }
 function pidConfigMatch(a,b){return ['periodMs','integralMax','outputMax','deadzone','ffGain'].every(k=>Math.abs(Number(a[k])-Number(b[k]))<=Math.max(1e-6,Math.abs(Number(b[k]))*2e-5));}
 function writeVehicleConfig(){return withPidOnlineWork(async()=>{
   const axis=$('pid-param-axis').value,p=onlineConfigFromForm();
-  if(!validateOnlineConfig(axis,p))throw new Error('速度环配置无效：周期 1…20 ms 整数，积分≤输出≤1000，死区 0…500，前馈 0…5。');
+  if(!validateOnlineConfig(axis,p))throw new Error('速度环配置无效：周期 1…20 ms 整数，积分≤输出≤1000，死区 0…1000，前馈 0…5。');
   const before=await pidExchange('GET',axis);if(!before.editable)throw new Error('车辆尚不允许写入；请停止采集并停车至少 500 ms。');
   const applied=await pidExchange('CONFIG',axis,p,before.revision),verified=await pidExchange('GET',axis);
   if(applied.revision!==verified.revision||!pidConfigMatch(verified,p))throw new Error('控制配置读回值或版本不匹配。');
@@ -700,13 +733,200 @@ function pidAnalysisContext(){
   return {axis:inner?axis:null,base,known,canApply,used,sourceAnalysis:analysis,analysis:analysis&&selected?{...analysis,wheels:Object.fromEntries(WHEELS.map(w=>[w,w===selected?analysis.wheels[w]:{n:0}]))}:analysis};
 }
 
-const PID_HEADER='timestamp_ms,fl_target,fl_actual,fl_output,fr_target,fr_actual,fr_output,rl_target,rl_actual,rl_output,rr_target,rr_actual,rr_output';
-const pidStream={live:[],stored:[],liveCount:0,used:{},lastSeq:null,gaps:0,crc:0,expected:null,stats:'',lastDraw:0,complete:false};
+const PID_WHEEL_HEADER='timestamp_ms,fl_target,fl_actual,fl_output,fr_target,fr_actual,fr_output,rl_target,rl_actual,rl_output,rr_target,rr_actual,rr_output';
+const PID_HEADER=PID_WHEEL_HEADER+',driver_voltage,board_voltage,fl_i_out,fr_i_out,rl_i_out,rr_i_out';
+const pidStream={live:[],stored:[],analysis:[],voltage:[],iout:[],liveCount:0,used:{},lastSeq:null,gaps:0,crc:0,expected:null,stats:'',lastDraw:0,complete:false};
 const pidUpload={active:false,received:0,expected:null,startedAt:0,lastAt:0,rate:0,eta:null,complete:false};
-const pidTest={nextId:1,action:0,runTimer:null,replyTimer:null,pendingCommand:'',pendingId:0,state:'UNKNOWN',session:0,pendingRun:false,abortArm:false};
+// Ring tests use ordinary ULog43 and the existing OpenMV V4 session protocol.
+const ringLive={subject:'RING',rows:[],last:null,receivedAt:0,timer:null,busy:false,generation:0,pending:null,simulation:false,mode:0,tolerance:8,activeSession:null,startedMs:null};
+const ringCalibration={sources:{}};
+const materialColorNames=['','红','黄','蓝','绿','黑','浅蓝'];
+function ringSubject(){return $('ring-subject')?.value==='MATERIAL_STATIC'?'MATERIAL_STATIC':'RING';}
+function ringStorageKey(k,subject=ringSubject()){return (subject==='MATERIAL_STATIC'?'mecanum-material-':'mecanum-ring-')+'j'+k;}
+function ringTargetName(target,subject=ringSubject()){return subject==='MATERIAL_STATIC'?(materialColorNames[target]||'未知')+'色物料':'数字 '+target;}
+function switchRingSubject(){
+  const next=ringSubject();
+  if(ringLive.busy||pidTest.pendingCommand||pidTest.pendingRun||['RUNNING','STARTED','ARMED'].includes(pidTest.state)){$('ring-subject').value=ringLive.subject;ringStatus('请先停止当前测试，再切换目标类型。');return false;}
+  for(const k of ['00','01','10','11'])try{localStorage.setItem(ringStorageKey(k,ringLive.subject),$('ring-j'+k).value);}catch(_){}
+  ringLive.subject=next;clearTimeout(ringLive.timer);ringLive.rows=[];ringLive.last=null;ringLive.simulation=false;ringLive.activeSession=null;ringLive.startedMs=null;
+  $('ring-target').innerHTML=(next==='MATERIAL_STATIC'?materialColorNames.slice(1).map((v,i)=>`<option value="${i+1}">${i+1} · ${v}色</option>`):[1,2,3].map(v=>`<option value="${v}">数字 ${v}</option>`)).join('');$('ring-target').value='1';
+  $('ring-target-caption').textContent=next==='MATERIAL_STATIC'?'物料颜色':'目标编号';
+  $('ring-subject-note').textContent=next==='MATERIAL_STATIC'?'静止物料：一次只放一个目标颜色的物块，保留可识别顶面。跟踪锁定同一物块；多个同色候选或身份变化会停止。目标丢失超时退出。以图像中心为对齐点，不驱动夹爪。':'圆环：按数字编号选择。切换测试对象需先停止；两类标定独立。';
+  for(const k of ['00','01','10','11']){try{$('ring-j'+k).value=localStorage.getItem(ringStorageKey(k))||'';}catch(_){$('ring-j'+k).value='';}}
+  clearRingCalibration();$('ring-calibration').open=!validRingMatrix(ringMatrix());ringStatus('已切换到'+(next==='MATERIAL_STATIC'?'静止彩色物料':'数字圆环')+'，请先只观察。');renderRing();return true;
+}
+function ringNumber(id){const s=$(id).value.trim();return s===''?NaN:Number(s);}
+function ringMatrix(){return ['00','01','10','11'].map(k=>ringNumber('ring-j'+k));}
+function validRingMatrix(m){const scale=m.reduce((s,x)=>s+x*x,0),det=m[0]*m[3]-m[1]*m[2];return m.every(x=>finite(x)&&Math.abs(x)<=100000)&&scale>=1&&Math.abs(det)>.001*scale;}
+function ringFreshObservation(){const r=ringLive.last;return r&&!ringLive.simulation&&r.state===1&&r.valid&&r.age+Math.max(0,performance.now()-ringLive.receivedAt)<=450&&r.target===ringNumber('ring-target')&&r.subject===ringSubject()?r:null;}
+function captureRingCalibration(point){
+  const r=ringFreshObservation();
+  if(ringLive.busy||!r||r.mode!==0){$('ring-cal-message').textContent='请在“只观察”运行时记录当前编号的新鲜实车目标中心；模拟、过期数据和运动模式不能用于取点。';return false;}
+  if(Object.entries(ringCalibration.sources).some(([key,v])=>key!==point&&v.target!==r.target)){$('ring-cal-message').textContent='样本编号不同，请先清空三点，再用同一编号重新记录。';return false;}
+  $('ring-cal-'+point+'-cx').value=String(r.cx);$('ring-cal-'+point+'-cy').value=String(r.cy);
+  ringCalibration.sources[point]={subject:r.subject,target:r.target,cx:r.cx,cy:r.cy};
+  $('ring-cal-message').textContent=`已记录 ${point.toUpperCase()}：编号 ${r.target}，圆心 (${r.cx}, ${r.cy})。请按步骤实测位移，保持车身朝向不变。`;
+  return true;
+}
+function clearRingCalibration(){
+  for(const p of ['a','b','c'])for(const axis of ['cx','cy'])$('ring-cal-'+p+'-'+axis).value='';
+  $('ring-cal-distance-x').value='';$('ring-cal-distance-y').value='';ringCalibration.sources={};
+  $('ring-cal-message').textContent='三点已清空；当前 J 矩阵未改变。重新实测并点击计算后才会替换。';
+}
+function calculateRingCalibration(){
+  const message=$('ring-cal-message'),points=['a','b','c'].map(p=>['cx','cy'].map(axis=>ringNumber('ring-cal-'+p+'-'+axis)));
+  const dx=ringNumber('ring-cal-distance-x')*.01,dy=ringNumber('ring-cal-distance-y')*.01;
+  if(ringLive.busy||(['RUNNING','STARTED','ARMED'].includes(pidTest.state)&&!(pidTest.action===9&&ringLive.last?.mode===0))){message.textContent='请先停止运动测试，再计算并替换标定。';return false;}
+  if(!points.every(p=>p.every(finite)&&p[0]>=0&&p[0]<320&&p[1]>=0&&p[1]<240)||![dx,dy].every(d=>finite(d)&&Math.abs(d)>=.005&&Math.abs(d)<=.2)){message.textContent='请填完整的三点中心（320×240）和两段实测位移：绝对值 0.5～20 cm，前/左为正，后/右为负。不要把指令距离当实测距离。';return false;}
+  if(Object.values(ringCalibration.sources).some(s=>s.target!==ringNumber('ring-target')||s.subject!==ringSubject())){message.textContent='样本与当前编号不一致，请清空并重新取点。';return false;}
+  const x=points[1].map((v,i)=>v-points[0][i]),y=points[2].map((v,i)=>v-points[1][i]);
+  if(Math.hypot(...x)<4||Math.hypot(...y)<4){message.textContent='中心变化小于 4 px，难以区分位移与识别抖动；请重新实测，保持目标在视野内并取得更明显的变化。';return false;}
+  // Sequential samples: A -> B is body X; B -> C is body Y (no return to A).
+  const m=[x[0]/dx,y[0]/dy,x[1]/dx,y[1]/dy].map(v=>Number(v.toPrecision(6)));
+  if(!validRingMatrix(m)){message.textContent='两个方向的图像变化近似平行或矩阵超出范围，不能用于二维对齐。请核对前后/左右实测、车身转角和目标编号/颜色；旧矩阵保留。';return false;}
+  ['00','01','10','11'].forEach((k,i)=>{$('ring-j'+k).value=String(m[i]);try{localStorage.setItem(ringStorageKey(k),String(m[i]));}catch(_){}});
+  message.textContent='已计算并填入本机 J 矩阵（px/m，保留方向符号）；尚未写车，也未发运动命令。停止观察后先用小步单次对齐核对误差是否减小；这三点拟合不等于精度验收。';
+  renderRingCalibration();return true;
+}
+function renderRingCalibration(){
+  const el=$('ring-cal-preview'),m=ringMatrix();
+  if(!validRingMatrix(m)){el.textContent='未完成有效标定：目前只能“只观察”。相机的图像右/下不能直接当作车体前/左，请用下方三点计算器。';return;}
+  const r=ringFreshObservation();
+  if(!r){el.textContent='J 矩阵数值有效；等待当前编号的新鲜实车观测，随后预览微调方向。数值有效不代表已完成实车标定。';return;}
+  const tol=ringNumber('ring-tolerance'),max=ringNumber('ring-step')*.001;
+  if(!finite(tol)||!finite(max)||max<.001||max>.05){el.textContent='请先填有效的容差与单步上限，再预览微调。';return;}
+  if(Math.abs(r.dx)<=tol&&Math.abs(r.dy)<=tol){el.textContent='当前误差在设定容差内，按此矩阵无需微调；单次对齐仍需连续稳定确认。';return;}
+  const det=m[0]*m[3]-m[1]*m[2];
+  let x=-.35*(m[3]*r.dx-m[1]*r.dy)/det,y=-.35*(-m[2]*r.dx+m[0]*r.dy)/det;
+  const length=Math.hypot(x,y),scale=length?clamp(length,.001,max)/length:1;x*=scale;y*=scale;
+  el.textContent=`当前矩阵预计下一步：${x>=0?'前进':'后退'} ${Math.abs(x*1000).toFixed(2)} mm，${y>=0?'左移':'右移'} ${Math.abs(y*1000).toFixed(2)} mm（车体系，合成步长 ${(Math.hypot(x,y)*1000).toFixed(2)} mm）。这是计算预览；只观察模式不执行。`;
+}
+function ringStatus(text){$('ring-status').textContent=text;}
+function cancelRingSequence(){
+  ringLive.generation++;ringLive.busy=false;
+  if(ringLive.pending){const p=ringLive.pending;ringLive.pending=null;clearTimeout(p.timer);if(pidTest.pendingId===p.id){pidTest.pendingId=0;pidTest.pendingCommand='';}p.reject(new Error('圆环启动已取消'));}
+}
+function ringExchange(wire,expected,generation){
+  if(generation!==ringLive.generation)return Promise.reject(new Error('圆环启动已取消'));
+  const id=pidTest.nextId++;
+  return new Promise((resolve,reject)=>{
+    const timer=setTimeout(()=>{if(ringLive.pending?.id===id){ringLive.pending=null;pidTest.pendingCommand='';pidTest.pendingId=0;reject(new Error(expected+'：3 秒内未收到车辆应答；请检查 PID_Test 固件和蓝牙回传'));}},3000);
+    ringLive.pending={id,expected,resolve,reject,timer,generation};pidTest.pendingId=id;pidTest.pendingCommand='RING';
+    bt10WriteText(wire(id),()=>ringLive.pending?.id===id&&generation===ringLive.generation).catch(e=>{if(ringLive.pending?.id===id){ringLive.pending=null;clearTimeout(timer);pidTest.pendingCommand='';pidTest.pendingId=0;reject(e);}});
+  });
+}
+function beginUlogTest(action,visualSession=null,visualStartedMs=null){
+  archiveFinish(false);archiveLine('#BTLOG,BEGIN\n');bt10.ended=false;realtime.ended=false;
+  pidTest.action=action;pidTest.routeTerminal=null;resetPidStream();resetRealtimeSession();
+  if(action===9){ringLive.rows=[];ringLive.last=null;ringLive.simulation=false;ringLive.activeSession=visualSession;ringLive.startedMs=visualStartedMs;renderRing();}
+}
+async function startPickTest(){
+  if(ringLive.busy||pidTest.pendingId||['RUNNING','STARTED','ARMED'].includes(pidTest.state))return false;
+  if(!$('pick-zero-confirm').checked){$('pick-status').textContent='请先确认本轮人工零位、安装方向与旋转范围。';return false;}
+  if(!bt10.writeCharacteristic){$('pick-status').textContent='请先直接连接 BT10。';return false;}
+  const slot=Number($('pick-slot').value),reverse=Number($('pick-mode').value),cw=Number($('pick-clockwise').value);
+  if(![1,2,3].includes(slot)||![0,1].includes(reverse)||![0,1].includes(cw))return false;
+  ringLive.busy=true;const generation=++ringLive.generation;let requested=false;
+  try{
+    $('pick-status').textContent='等待停车复位、选盘配置和启动应答…';
+    await ringExchange(id=>`@PID TEST_RESET ${id}\n`,'READY',generation);
+    await ringExchange(id=>`@PID PICKCFG ${id} ${slot} ${reverse} ${cw}\n`,'PICK_CONFIGURED',generation);
+    if(generation!==ringLive.generation)throw new Error('启动已取消');
+    $('pid-test-action').value='10';pidTest.action=10;requested=true;
+    await ringExchange(id=>`@PID TEST ${id} 10\n`,'STARTED',generation);
+    $('pick-zero-confirm').checked=false;
+    $('pick-status').textContent=`${slot}号盘：先转至装卸位，再执行${reverse?'托盘取料':'地面取料'}。`;return true;
+  }catch(e){if(requested&&generation===ringLive.generation)await pidTestCommand('STOP').catch(()=>{});$('pick-status').textContent='未启动或结果未确认：'+e.message;return false;}
+  finally{if(generation===ringLive.generation)ringLive.busy=false;}
+}
+
+async function startRingTest(){
+  if(!bt10.writeCharacteristic){ringStatus('请先直接连接 BT10。');return false;}
+  if(ringLive.busy||pidTest.pendingRun||pidTest.pendingCommand||pidOnline.busy||['RUNNING','STARTED','ARMED'].includes(pidTest.state)){ringStatus('当前测试或命令尚未结束，请先停止并等车辆应答。');return false;}
+  const num=id=>$(id).value.trim()===''?NaN:Number($(id).value);
+  const target=num('ring-target'),mode=num('ring-mode'),speed=num('ring-speed'),step=num('ring-step'),tol=num('ring-tolerance'),duration=Math.round(num('ring-duration')*1000);
+  const material=ringSubject()==='MATERIAL_STATIC',prefix=material?'MAT':'RING';
+  if(!(material?[1,2,3,4,5,6]:[1,2,3]).includes(target)||![0,1,2].includes(mode)||!Number.isInteger(speed)||speed<1||speed>12||!Number.isInteger(step)||step<1||step>50||!Number.isInteger(tol)||tol<1||tol>30||!finite(duration)||duration<1000||duration>35000){ringStatus('配置无效：圆环编号1～3 / 物料颜色1～6，速度 1～12 cm/s，单步 1～50 mm，容差 1～30 px，时间 1～35 s。');return false;}
+  const matrix=ringMatrix();
+  if(mode!==0&&!validRingMatrix(matrix)){$('ring-calibration').open=true;ringStatus('尚无有效标定：先选择“只观察”，用下方三点计算器完成实测标定；零矩阵、缺项或近奇异矩阵不能驱动车辆。');return false;}
+  clearTimeout(ringLive.timer);ringLive.busy=true;ringLive.mode=mode;ringLive.tolerance=tol;
+  const generation=++ringLive.generation;let runRequested=false;
+  try{
+    ringStatus('准备本轮：等待车辆 RESET / READY（需停车至少 500 ms）…');
+    await ringExchange(id=>`@PID TEST_RESET ${id}\n`,'READY',generation);
+    if(mode!==0){ringStatus('正在应用本轮实测标定…');await ringExchange(id=>`@PID ${prefix}CAL ${id} ${matrix.map(x=>Number(x.toPrecision(6))).join(' ')}\n`,'RING_CALIBRATED',generation);}
+    ringStatus('正在设置 '+ringTargetName(target)+'，等待 OpenMV 退出旧任务并确认空闲（最多 2 秒）…');
+    await ringExchange(id=>`@PID ${prefix}CFG ${id} ${target} ${mode} ${speed} ${step} ${tol} ${duration}\n`,'RING_CONFIGURED',generation);
+    if(generation!==ringLive.generation)throw new Error('圆环启动已取消');
+    $('pid-test-action').value='9';pidTest.action=9;
+    runRequested=true;await ringExchange(id=>`@PID TEST ${id} 9\n`,'STARTED',generation);
+    ringStatus('车辆已开始；等待 OpenMV 的 ALIGN 应答和新观测…');return true;
+  }catch(e){if(runRequested&&generation===ringLive.generation)await pidTestCommand('STOP').catch(()=>{});ringStatus('视觉测试未启动或未确认：'+e.message+(runRequested?'；已请求停车，请读回车辆状态。':'。停止后可重试。'));return false;}
+  finally{if(generation===ringLive.generation)ringLive.busy=false;}
+}
+function ringResult(row){
+  if(row.state===2)return row.mode===0?'观察时间结束，已停车':row.mode===2?'跟踪时间结束，已停车':'对齐完成，已停车';
+  return {3:'已取消并停车',4:'达到时间上限，未确认对齐',5:'故障停车'}[row.state]||null;
+}
+function receiveRingLine(line){
+  const f=line.trim().split(',');if(f.length!==20||!['RING','MATERIAL_STATIC'].includes(f[1])||f[1]!==ringSubject())return false;
+  const a=f.slice(2,19).map(v=>v.trim()===''?NaN:Number(v));
+  if(!a.every(finite))return false;
+  const [ms,state,reason,target,mode,phase,session,step,corrections,calibrated,valid,age,dx,dy,cx,cy,good]=a;
+  if(![0,1,2,3,4,5].includes(state)||![0,1,2].includes(mode)||target<1||target>(f[1]==='MATERIAL_STATIC'?6:3)||age<0||session<1||session>65535)return false;
+  // Bind only to a session/time explicitly returned by this RUN request.
+  // A power cycle may legitimately reset the MCU session counter to one.
+  if(!ringLive.simulation&&ringLive.activeSession!==null){
+    if(session!==ringLive.activeSession||((ms-ringLive.startedMs)>>>0)>36000)return false;
+    const last=ringLive.last;
+    if(last&&(((ms-last.ms)>>>0)>=0x80000000||step<last.step||last.state>=2&&state<2))return false;
+  }
+  const row={subject:f[1],ms,state,reason,target,mode,phase,session,step,corrections,calibrated,valid,age,dx,dy,cx,cy,good,error:f[19]};
+  ringLive.last=row;ringLive.receivedAt=performance.now();ringLive.rows.push(row);if(ringLive.rows.length>4000)ringLive.rows.shift();
+  if(!ringLive.simulation&&pidTest.action===9){const end=ringResult(row);if(end)pidTest.routeTerminal={state:['READY','RUNNING','DONE','CANCELLED','TIMEOUT','FAULT'][state],label:end,reason};}
+  renderRing();clearTimeout(ringLive.timer);ringLive.timer=setTimeout(renderRing,600);return true;
+}
+function renderRing(){
+  renderRingCalibration();
+  const r=ringLive.last,elapsed=Math.max(0,performance.now()-ringLive.receivedAt),fresh=r&&r.valid&&r.age+elapsed<=450;
+  if(r&&!ringLive.busy){const end=ringResult(r),phase=['空闲','指令已发送，等待相机 ALIGN 应答（最多 1.6 秒）',r.step===0?'相机已接单，正在识别编号（最多 10 秒）':'等待本步骤新观测（最多 2.5 秒）','计算修正','底盘微调中，显示上一步观测','等待相机确认完成和 IDLE（最多 2.5 秒）','对齐成功','视觉故障'][r.phase]||'未知';
+    ringStatus(`${ringLive.simulation?'【网页模拟】 ':''}${ringTargetName(r.target,r.subject)} · ${end||phase} · dx ${r.dx} px / dy ${r.dy} px · ${r.phase===4?'移动前的历史观测':fresh?'观测新鲜':'观测无效/已过期/尚无观测'} · 观测年龄 ${Math.round(r.age+elapsed)} ms · 微调 ${r.corrections} 次 · session ${r.session} / step ${r.step} · 标定${r.calibrated?'有效':'未设置'}${r.error!=='NONE'?' · '+r.error:''}`);
+    if(!ringLive.simulation&&r.state===1&&elapsed>1500)
+      ringStatus(`视觉遥测已中断 ${Math.round(elapsed)} ms；车辆当前状态未知，请恢复连接后读取测试状态。最后 session ${r.session} / step ${r.step}；蓝牙断开不等于车辆已停车。`);
+  }
+  const cv=canvasContext('ring-view');if(cv){const {g,w,h}=cv,left=28,top=34,sw=Math.min(w-56,(h-62)*4/3),sh=sw*3/4,x=v=>left+v/320*sw,y=v=>top+v/240*sh;
+    g.strokeStyle='#58738c';g.strokeRect(left,top,sw,sh);g.fillStyle='#b8cede';g.font='12px sans-serif';g.fillText('图像坐标 320×240 · 目标点由 OpenMV dx/dy 定义',12,18);
+    if(r&&(r.valid||ringLive.rows.some(v=>v.session===r.session&&v.valid))){const tx=r.cx-r.dx,ty=r.cy-r.dy,tol=ringLive.tolerance;
+      g.strokeStyle='#54d492';g.strokeRect(x(tx-tol),y(ty-tol),tol*2/320*sw,tol*2/240*sh);g.beginPath();g.moveTo(x(tx)-8,y(ty));g.lineTo(x(tx)+8,y(ty));g.moveTo(x(tx),y(ty)-8);g.lineTo(x(tx),y(ty)+8);g.stroke();
+      g.strokeStyle=fresh&&r.phase!==4?'#65b8ff':'#82909e';g.beginPath();g.moveTo(x(tx),y(ty));g.lineTo(x(r.cx),y(r.cy));g.stroke();g.beginPath();g.arc(x(r.cx),y(r.cy),8,0,Math.PI*2);g.stroke();g.fillText(`目标中心 (${r.cx}, ${r.cy})  目标 (${tx}, ${ty})`,12,h-8);
+    }else g.fillText('等待实际圆环观测，或点击网页模拟自测',12,h-12);
+  }
+  const plot=canvasContext('ring-error-chart');if(plot){const {g,w,h}=plot,rows=ringLive.rows.filter(v=>v.valid),tol=ringLive.tolerance,span=rows.length?Math.max(1,(rows.at(-1).ms-rows[0].ms)>>>0):1,limit=rows.reduce((m,v)=>Math.max(m,Math.abs(v.dx),Math.abs(v.dy)),Math.max(10,tol*2)),axes=pidChartAxes(plot,-limit,limit,0);
+    g.fillStyle='#b8cede';g.font='12px sans-serif';g.fillText('圆心误差 px：dx 蓝 / dy 黄 · 横轴为本轮秒数',12,18);
+    for(const bound of [-tol,tol]){g.strokeStyle='#54d492';g.beginPath();g.moveTo(axes.left,axes.y(bound));g.lineTo(axes.right,axes.y(bound));g.stroke();}
+    for(const [field,color] of [['dx','#65b8ff'],['dy','#ffd166']]){g.strokeStyle=color;g.beginPath();rows.forEach((v,i)=>{const x=axes.left+((v.ms-rows[0].ms)>>>0)/span*(axes.right-axes.left),y=axes.y(v[field]);if(!i||((v.ms-rows[i-1].ms)>>>0)>450)g.moveTo(x,y);else g.lineTo(x,y);});g.stroke();}
+    if(rows.length){g.fillStyle='#b8cede';g.fillText('0 s',axes.left,h-8);g.fillText((span/1000).toFixed(1)+' s',w-65,h-8);}
+  }
+  clearTimeout(ringLive.timer);
+  if(r&&!ringLive.simulation&&r.state===1)ringLive.timer=setTimeout(renderRing,500);
+}
+function ringSelfTest(){
+  if(ringLive.busy||['RUNNING','STARTED','ARMED'].includes(pidTest.state)){ringStatus('请先停止实际测试，避免模拟覆盖实车显示。');return false;}
+  ringLive.rows=[];ringLive.last=null;ringLive.simulation=true;ringLive.tolerance=8;
+  for(let i=0;i<50;i++){const dx=Math.round(60*Math.exp(-i/12)),dy=-Math.round(35*Math.exp(-i/12));receiveRingLine(`#BTLOG,${ringSubject()},${i*100},${i===49?2:1},${i===49?1:0},2,1,${i===49?6:2},1,${i},${Math.min(8,Math.floor(i/6))},1,1,0,${dx},${dy},${160+dx},${120+dy},${i>40?4:0},NONE`);}
+  return true;
+}
+function downloadRing(){if(!ringLive.rows.length)return notify('尚无圆环观测数据。',true);const header='subject,timestamp_ms,state,reason,target,mode,vision_phase,session,step,corrections,calibrated,valid,age_ms,dx_px,dy_px,cx_px,cy_px,stable_count,error';const fields=['subject','ms','state','reason','target','mode','phase','session','step','corrections','calibrated','valid','age','dx','dy','cx','cy','good','error'];downloadParts([header+'\n'+ringLive.rows.map(r=>fields.map(k=>r[k]).join(',')).join('\n')+'\n'],(ringLive.simulation?'SIMULATED_':'BT10_')+(ringSubject()==='MATERIAL_STATIC'?'static_material':'ring')+'_observations.csv');}
+
+const pidTest={nextId:1,action:0,runTimer:null,replyTimer:null,pendingCommand:'',pendingId:0,state:'UNKNOWN',session:0,pendingRun:false,abortArm:false,configFallback:null,routeTerminal:null};
 function pidTestText(text){const el=$('pid-test-status-text');if(el)el.textContent=text;}
-function cancelPidTestPending(){pidTest.pendingRun=false;pidTest.abortArm=false;clearTimeout(pidTest.runTimer);clearTimeout(pidTest.replyTimer);pidTest.pendingCommand='';pidTest.pendingId=0;}
+function pidRouteResult(state,reason){
+  const terminal={2:['DONE','已到位'],3:['CANCELLED','已取消'],4:['TIMEOUT','达到最大时间，未确认到位'],5:['FAULT','故障停止']}[state];
+  return terminal?{state:terminal[0],label:terminal[1],reason}:null;
+}
+function cancelPidTestPending(){cancelRingSequence();pidTest.pendingRun=false;pidTest.abortArm=false;clearTimeout(pidTest.runTimer);clearTimeout(pidTest.replyTimer);pidTest.pendingCommand='';pidTest.pendingId=0;}
 async function pidTestCommand(command,action=0){
+  if(ringLive.busy&&command!=='STOP')throw new Error('圆环启动正在处理中，请等待或点击停止');
   if(!bt10.writeCharacteristic){pidTestText('请先点击“直接连接 BT10”；电脑日志源不能发送测试命令。');throw new Error('BT10 未直连');}
   const id=pidTest.nextId++;
   clearTimeout(pidTest.replyTimer);pidTest.pendingCommand=command;pidTest.pendingId=id;
@@ -717,16 +937,87 @@ async function pidTestCommand(command,action=0){
   return id;
 }
 async function pidTestPrepare(){try{clearTimeout(pidTest.runTimer);pidTest.pendingRun=false;pidTest.abortArm=false;await pidTestCommand('RESET');}catch(e){notify('准备下一轮失败：'+e.message,true);}}
+async function pidSlowConfig(){
+  if(ringLive.busy){notify('圆环启动正在处理中，请等待或点击停止。',true);return false;}
+  if(!bt10.writeCharacteristic){notify('请先直接连接 BT10。',true);return false;}
+  const speed=Math.round(Number($('pid-slow-speed')?.value)),direction=Number($('pid-slow-direction')?.value);
+  const durationSeconds=Number($('pid-slow-duration')?.value);
+  const duration=Math.round((Number.isFinite(durationSeconds)?durationSeconds:8)*1000);
+  if(!Number.isFinite(speed)||speed<1||speed>200||!Number.isFinite(durationSeconds)||durationSeconds<0.1||durationSeconds>600||duration<100||duration>600000||![0,1,2,3,4,5,6,7,8,9].includes(direction)){notify('闭环目标必须为 1～200 cm/s，时间必须为 0.1～600 秒，方向必须有效。',true);return false;}
+  const id=pidTest.nextId++;pidTest.pendingCommand='CONFIG';pidTest.pendingId=id;
+  /* Keep the old four-argument TESTCFG wire format usable with PID_Test
+   * firmware that predates configurable duration.  A non-default duration
+   * is attempted with the new format first; receivePidLine() transparently
+   * retries the legacy command if that firmware reports MALFORMED. */
+  pidTest.configFallback={id,speed,direction,duration,legacyTried:duration===8000};
+  clearTimeout(pidTest.replyTimer);pidTest.replyTimer=setTimeout(()=>{if(pidTest.pendingCommand==='CONFIG'&&pidTest.pendingId===id){pidTest.pendingCommand='';pidTest.pendingId=0;pidTestText('低速设置 2 秒内未收到车辆应答。');}},2000);
+  pidTestText(`正在设置闭环：${speed} cm/s，${(duration/1000).toFixed(1)} s，方向 ${['前进','后退','左移','右移','原地左转','原地右转','前左斜向','前右斜向','后左斜向','后右斜向'][direction]}…`);
+  try{
+    const wire=duration===8000
+      ? `@PID TESTCFG ${id} ${speed} ${direction}\n`
+      : `@PID TESTCFG ${id} ${speed} ${direction} ${duration}\n`;
+    await bt10WriteText(wire);return true;
+  }
+  catch(e){clearTimeout(pidTest.replyTimer);pidTest.pendingCommand='';pidTest.pendingId=0;notify('低速设置失败：'+e.message,true);return false;}
+}
+async function pidRouteConfig(){
+  if(!bt10.writeCharacteristic){notify('请先直接连接 BT10。',true);return false;}
+  if(pidTest.pendingRun||pidTest.pendingCommand||pidOnline.busy){notify('已有调试命令在处理中，请等待车辆应答。',true);return false;}
+  const speed=Math.round(Number($('pid-route-speed')?.value));
+  const direction=Number($('pid-route-direction')?.value);
+  const distance=Math.round(Number($('pid-route-distance')?.value));
+  const durationSeconds=Number($('pid-route-duration')?.value);
+  const duration=Math.round((Number.isFinite(durationSeconds)?durationSeconds:15)*1000);
+  if(!Number.isFinite(speed)||speed<1||speed>200||!Number.isFinite(distance)||distance<1||distance>1000||
+     !Number.isFinite(durationSeconds)||durationSeconds<0.1||durationSeconds>600||
+     ![0,1,2,3,6,7,8,9].includes(direction)){
+    notify('外环路线速度必须为 1～200 cm/s，距离 1～1000 cm，时间 0.1～600 秒，方向必须为平移或斜向。',true);return false;
+  }
+  const id=pidTest.nextId++;pidTest.pendingCommand='ROUTE_CONFIG';pidTest.pendingId=id;
+  clearTimeout(pidTest.replyTimer);pidTest.replyTimer=setTimeout(()=>{if(pidTest.pendingCommand==='ROUTE_CONFIG'&&pidTest.pendingId===id){pidTest.pendingCommand='';pidTest.pendingId=0;pidTestText('外环路线设置 2 秒内未收到车辆应答。');}},2000);
+  pidTestText(`正在设置外环路线：${speed} cm/s，${distance} cm，${(duration/1000).toFixed(1)} s…`);
+  try{await bt10WriteText(`@PID ROUTECFG ${id} ${speed} ${direction} ${distance} ${duration}\n`);return true;}
+  catch(e){clearTimeout(pidTest.replyTimer);pidTest.pendingCommand='';pidTest.pendingId=0;notify('外环路线设置失败：'+e.message,true);return false;}
+}
 async function pidTestRun(){try{
   if(pidTest.pendingRun||pidTest.pendingCommand||pidOnline.busy){notify('已有 PID 测试命令在处理中，请等待车辆应答。',true);return false;}
-  if(pidStream.liveCount>0&&!pidStream.complete){notify('当前实时日志流仍在运行，请先点击“停止实时”并等待结束后再开始测试。',true);return false;}
-  clearTimeout(pidTest.runTimer);const action=Number($('pid-test-action').value)||0;pidTest.action=action;pidTest.abortArm=false;pidTest.pendingRun=true;pidTestText('已请求高频采集，等待 PID_ARMED 后启动动作…');pidTest.runTimer=setTimeout(()=>{if(pidTest.pendingRun){pidTest.pendingRun=false;pidTest.abortArm=true;notify('等待 PID_ARMED 超时，正在取消本次采集…',true);sendPidCommand('STOP').catch(()=>{});}},3000);await bt10WriteText('@PID START\n');return true;
+  const action=Number($('pid-test-action').value)||0;
+  if(action===10)return startPickTest();
+  if(action===9)return startRingTest();
+  if(pidStream.liveCount>0&&!pidStream.complete&&action!==8){notify('当前实时日志流仍在运行，请先点击“停止实时”并等待结束后再开始测试。',true);return false;}
+  clearTimeout(pidTest.runTimer);pidTest.action=action;pidTest.abortArm=false;
+  if(action===8){
+    pidTestText('外环路线测试使用普通 ULog43，直接等待车辆应答；不会启动 200 Hz PID Burst。');
+    await pidTestCommand('RUN',action);return true;
+  }
+  pidTest.pendingRun=true;pidTestText('已请求高频采集，等待 PID_ARMED 后启动动作…');pidTest.runTimer=setTimeout(()=>{if(pidTest.pendingRun){pidTest.pendingRun=false;pidTest.abortArm=true;notify('等待 PID_ARMED 超时，正在取消本次采集…',true);sendPidCommand('STOP').catch(()=>{});}},3000);await bt10WriteText('@PID START\n');return true;
 }catch(e){pidTest.pendingRun=false;pidTest.abortArm=false;clearTimeout(pidTest.runTimer);notify('开始动作失败：'+e.message,true);return false;}}
-async function pidTestStop(){try{const running=pidTest.state==='RUNNING'||pidTest.state==='STARTED';pidTest.pendingRun=false;clearTimeout(pidTest.runTimer);pidTest.abortArm=!running;if(running)await pidTestCommand('STOP');await sendPidCommand('STOP');}catch(e){notify('停止动作失败：'+e.message,true);}}
+async function pidTestStop(){cancelRingSequence();try{const running=pidTest.state==='RUNNING'||pidTest.state==='STARTED';pidTest.pendingRun=false;clearTimeout(pidTest.runTimer);pidTest.abortArm=!running;await pidTestCommand('STOP');await sendPidCommand('STOP');}catch(e){notify('停止动作失败：'+e.message,true);}}
+const pidSleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+async function forceStopAndResetPid(){
+  cancelRingSequence();
+  if(!bt10.writeCharacteristic){notify('请先直接连接 BT10；强制停车不能通过电脑日志源执行。',true);return;}
+  let stopError=null;
+  try{
+    const active=pidTest.state==='RUNNING'||pidTest.state==='STARTED'||pidTest.state==='ARMED'||pidTest.pendingRun;
+    pidTest.pendingRun=false;pidTest.abortArm=true;clearTimeout(pidTest.runTimer);
+    try{await pidTestCommand('STOP');}catch(e){stopError=e;}
+    /* Always send the logger stop as a second, idempotent safety action. */
+    try{await bt10WriteText('@PID STOP\n');}catch(e){stopError=stopError||e;}
+    await pidSleep(650); /* firmware reset gate requires 500 ms stationary */
+    if(stopError)throw stopError;
+    await pidTestCommand('RESET');
+    $('pid-param-status').textContent='当前测试已强制停车并复位到调试初始阶段；PID 输入始终可直接编辑，写入时仍由固件停车门控检查。';
+    notify('已强制停车并复位调试流程，可以直接输入新的 PID。');
+  }catch(e){
+    $('pid-param-status').textContent='强制停车/复位未完成：'+e.message+'；PID 输入仍可编辑，但写入由固件安全门控决定。';
+    notify('强制停车/复位失败：'+e.message,true);
+  }
+}
 async function pidTestStatus(){try{await pidTestCommand('STATUS');}catch(e){notify('读取测试状态失败：'+e.message,true);}}
 async function pidDeadzoneRun(){
   const sel=$('pid-test-action');
-  try{if(sel)sel.value='4';pidTest.action=4;const started=await pidTestRun();if(started)pidTestText('已请求低速正反向死区测量；完成后网页将按四轮输出/实测自动估计正反向阈值。');}
+  try{if(sel)sel.value='7';pidTest.action=7;const started=await pidTestRun();if(started)pidTestText('已请求自动低速死区辨识：当前死区起步、PWM递增至运动后递减；网页将按四轮输出/实测自动估计起动与匀速阈值。');}
   catch(e){notify('死区测量启动失败：'+e.message,true);}
 }
 function pidCrc(bytes){let crc=65535;for(const b of bytes){crc^=b<<8;for(let i=0;i<8;i++)crc=((crc&32768)?(crc<<1)^0x1021:crc<<1)&65535;}return crc;}
@@ -738,7 +1029,24 @@ function createPidWireDecoder(onText){
       if(pending[0]===165){
         if(pending.length<2)return;
         if(pending[1]!==90){pending.shift();continue;}
-        if(pending.length<36)return;
+        if(pending.length<4)return;
+        const frameLength=pending[3]===3?16:pending[3]===4?20:36;
+        if(pending.length<frameLength)return;
+        if(pending[3]===3){
+          const f=pending.slice(0,16),crc=pidCrc(f.slice(2,14));
+          if(f[2]!==1||crc!==(f[14]|f[15]<<8)){pidStream.crc++;pending.shift();resync=true;continue;}
+          pending.splice(0,16);const seq=f[4]|f[5]<<8,ms=(f[6]+f[7]*256+f[8]*65536+f[9]*16777216)>>>0;
+          const cv=(i)=>{let v=f[i]|f[i+1]<<8;return v&32768?v-65536:v;};
+          onText(`#BTLOG,PID_VOLT,${seq},${ms},${(cv(10)/100).toFixed(2)},${(cv(12)/100).toFixed(2)}\n`);continue;
+        }
+        if(pending[3]===4){
+          const f=pending.slice(0,20),crc=pidCrc(f.slice(2,18));
+          if(f[2]!==1||crc!==(f[18]|f[19]<<8)){pidStream.crc++;pending.shift();resync=true;continue;}
+          pending.splice(0,20);const seq=f[4]|f[5]<<8,ms=(f[6]+f[7]*256+f[8]*65536+f[9]*16777216)>>>0;
+          const vals=[10,12,14,16].map(i=>{let v=f[i]|f[i+1]<<8;return v&32768?v-65536:v;});
+          onText(`#BTLOG,PID_IOUT,${seq},${ms},${vals.map(v=>(v/10).toFixed(1)).join(',')}\n`);continue;
+        }
+
         const f=pending.slice(0,36),crc=pidCrc(f.slice(2,34));
         if(f[2]!==1||![1,2].includes(f[3])||crc!==(f[34]|f[35]<<8)){pidStream.crc++;pending.shift();resync=true;continue;}
         pending.splice(0,36);
@@ -754,7 +1062,7 @@ function createPidWireDecoder(onText){
     }
   },reset(){pending=[];resync=false;}};
 }
-function resetPidStream(){Object.assign(pidStream,{live:[],stored:[],liveCount:0,used:{},lastSeq:null,gaps:0,crc:0,expected:null,stats:'',lastDraw:0,complete:false});Object.assign(pidUpload,{active:false,received:0,expected:null,startedAt:0,lastAt:0,rate:0,eta:null,complete:false});renderPidUpload();}
+function resetPidStream(){Object.assign(pidStream,{live:[],stored:[],analysis:[],voltage:[],iout:[],liveCount:0,used:{},lastSeq:null,gaps:0,crc:0,expected:null,stats:'',lastDraw:0,complete:false});Object.assign(pidUpload,{active:false,received:0,expected:null,startedAt:0,lastAt:0,rate:0,eta:null,complete:false});renderPidUpload();}
 function renderPidUpload(){
   const bar=$('pid-upload-progress'),text=$('pid-upload-text');if(!bar||!text)return;
   const n=pidUpload.received,total=pidUpload.expected,ratio=total>0?Math.min(1,n/total):0;bar.value=ratio;
@@ -765,59 +1073,149 @@ function renderPidUpload(){
   text.textContent=pidUpload.complete?`停车上传完成：${n}/${total??'未知'} 帧（${pct}） · 平均 ${rate.toFixed(1)} 帧/s`:`停车上传中：${n}/${total??'待统计'} 帧（${pct}） · ${rate.toFixed(1)} 帧/s · 已用 ${elapsed.toFixed(1)} s · 预计剩余 ${eta===null?'计算中':eta.toFixed(1)+' s'}`;
 }
 function estimateDeadzone(){
-  const out=$('pid-deadzone-result'),rows=pidStream.stored;if(!out||rows.length<20)return;
+  const out=$('pid-deadzone-result'),rows=pidStream.analysis.length?pidStream.analysis:(pidStream.stored.length?pidStream.stored:pidStream.live);
+  if(!out||rows.length<100)return;
+  const median=a=>{const x=a.slice().sort((u,v)=>u-v);return x.length?x[Math.floor((x.length-1)/2)]:NaN;};
   const result=WHEELS.map((wheel,wi)=>{
-    const t=1+wi*3,a=t+1,u=t+2,answer={wheel:wheel.toUpperCase(),positive:null,negative:null,positiveN:0,negativeN:0};
+    const t=1+wi*3,a=t+1,u=t+2,answer={wheel:wheel.toUpperCase(),positive:null,negative:null,positiveStable:null,negativeStable:null,positiveSpeed:null,negativeSpeed:null,positiveStableSpeed:null,negativeStableSpeed:null,positiveN:0,negativeN:0};
     for(const sign of [1,-1]){
-      const candidates=rows.filter(r=>sign*r[t]>0&&Math.abs(r[a])>=Math.max(1,Math.abs(r[t])*.05)&&sign*r[a]>0).map(r=>Math.abs(r[u])).filter(finite).sort((x,y)=>x-y);
-      const key=sign>0?'positive':'negative';answer[key]=candidates.length?candidates[Math.floor(Math.min(candidates.length-1,Math.max(0,candidates.length*.2)))]:null;answer[key+'N']=candidates.length;
+      const levels=new Map();
+      rows.forEach(r=>{const output=Number(r[u]),actual=Number(r[a]),time=Number(r[0]);if(![output,actual,time].every(finite)||sign*output<=0)return;const level=Math.round(Math.abs(output)/5)*5;if(level<5)return;let q=levels.get(level);if(!q)levels.set(level,q=[]);q.push({time,actual,output});});
+      const candidates=[...levels.entries()].sort((x,y)=>x[0]-y[0]).map(([level,samples])=>{
+        const times=samples.map(x=>x.time),span=(Math.max(...times)-Math.min(...times));
+        const core=samples.filter(x=>x.time>=Math.min(...times)+span*.2&&x.time<=Math.max(...times)-span*.2);
+        const speeds=core.map(x=>sign*x.actual).filter(finite),mean=speeds.length?speeds.reduce((q,x)=>q+x,0)/speeds.length:NaN;
+        const absMean=speeds.length?speeds.reduce((q,x)=>q+Math.abs(x),0)/speeds.length:NaN;
+        const variance=speeds.length?speeds.reduce((q,x)=>q+(x-mean)*(x-mean),0)/speeds.length:NaN;
+        const moving=speeds.length>=40&&speeds.filter(x=>x>=5).length/speeds.length>=.6&&mean>=5;
+        const stable=moving&&Math.sqrt(variance)<=Math.max(3,Math.abs(mean)*.20);
+        return {level,span,mean,absMean,n:speeds.length,moving,stable};
+      }).filter(x=>x.span>=700);
+      const moving=candidates.find(x=>x.moving),stable=candidates.find(x=>x.stable),prefix=sign>0?'positive':'negative';
+      answer[prefix]=moving?moving.level:null;answer[prefix+'N']=moving?moving.n:0;answer[prefix+'Speed']=moving?moving.mean:null;
+      answer[prefix+'Stable']=stable?stable.level:null;answer[prefix+'StableSpeed']=stable?stable.mean:null;
     }
     return answer;
   });
   const usable=result.filter(x=>x.positive!==null||x.negative!==null);
-  if(!usable.length){out.textContent='死区测量未得到有效启动样本：请确认动作4已完整运行、编码器有反馈且未持续饱和。';return;}
-  out.innerHTML='<b>死区测量结果（估计）</b><p class="note">以目标与实际同向且实际速度超过目标 5% 的首批样本估计输出阈值；这是诊断值，不是自动写入值。正/负方向不对称时应分别保留。</p><table><thead><tr><th>轮</th><th>正向阈值</th><th>反向阈值</th><th>有效样本</th><th>操作</th></tr></thead><tbody>'+result.map(x=>`<tr><td>${x.wheel}</td><td>${x.positive===null?'—':x.positive.toFixed(1)}</td><td>${x.negative===null?'—':x.negative.toFixed(1)}</td><td>${x.positiveN}/${x.negativeN}</td><td>${x.positive===null&&x.negative===null?'—':`<button data-dz-axis="${x.wheel}">填入该轮</button>`}</td></tr>`).join('')+'</tbody></table>';
-  out.querySelectorAll('[data-dz-axis]').forEach(btn=>btn.onclick=()=>{const x=result.find(v=>v.wheel===btn.dataset.dzAxis);const vals=[x?.positive,x?.negative].filter(v=>finite(v));if(!vals.length)return;$('pid-param-axis').value=btn.dataset.dzAxis;$('pid-param-deadzone').value=Math.max(...vals).toFixed(1);$('pid-param-status').textContent=`已填入 ${btn.dataset.dzAxis} 死区补偿估计值（取正反向较大值）；尚未写入，请停车核对后写入。`;});
+  if(!usable.length){out.textContent='开环死区扫描未检测到可靠起动：请确认动作5完整运行、四轮编码器有反馈且车辆未被架空。';return;}
+  out.innerHTML='<b>开环 PWM 死区测量结果</b><p class="note">每级 PWM 保持约 1 秒、每级增加 5。起动 PWM 是编码器检测到同向运动的首个级；匀速 PWM 还要求平台内平均速度≥5 pulse/s 且速度波动≤20%。结果只填入死区建议，不会自动写车。</p><table><thead><tr><th>轮</th><th>正向起动 / 匀速 PWM</th><th>反向起动 / 匀速 PWM</th><th>对应速度 pulse/s</th><th>样本</th><th>操作</th></tr></thead><tbody>'+result.map(x=>`<tr><td>${x.wheel}</td><td>${x.positive===null?'—':x.positive.toFixed(0)} / ${x.positiveStable===null?'—':x.positiveStable.toFixed(0)}</td><td>${x.negative===null?'—':x.negative.toFixed(0)} / ${x.negativeStable===null?'—':x.negativeStable.toFixed(0)}</td><td>${x.positiveSpeed===null?'—':x.positiveSpeed.toFixed(1)} / ${x.negativeSpeed===null?'—':x.negativeSpeed.toFixed(1)}</td><td>${x.positiveN}/${x.negativeN}</td><td>${x.positive===null&&x.negative===null?'—':`<button data-dz-axis="${x.wheel}">填入起动死区</button>`}</td></tr>`).join('')+'</tbody></table>';
+  out.querySelectorAll('[data-dz-axis]').forEach(btn=>btn.onclick=()=>{const x=result.find(v=>v.wheel===btn.dataset.dzAxis);const vals=[x?.positiveStable,x?.negativeStable].filter(v=>finite(v));const fallback=[x?.positive,x?.negative].filter(v=>finite(v));const chosen=vals.length?vals:fallback;if(!chosen.length)return;$('pid-param-axis').value=btn.dataset.dzAxis;$('pid-param-deadzone').value=Math.max(...chosen).toFixed(0);$('pid-param-status').textContent=`已填入 ${btn.dataset.dzAxis} 低速匀速死区估计值（取正反向较大值）；尚未写入，请停车核对后写入。`;});
 }
+
 function encodePidUsed(p){return '#BTLOG,PID_USED,0,'+p.revision+','+p.axis+',READ,'+PID_VALUE_KEYS.map(k=>p[k]).join(',')+','+(p.editable?1:0)+'\n';}
-function pidCsv(){return Object.values(pidStream.used).map(encodePidUsed).join('')+PID_HEADER+'\n'+pidStream.stored.map(r=>r.join(',')).join('\n')+'\n'+(pidStream.stats?pidStream.stats+'\n':'');}
+// Causal hold only: no future samples or interpolation. ADC updates at ~10 Hz.
+function pidVoltageAt(ms,volts=pidStream.voltage,cursor={i:0}){
+  while(cursor.i+1<volts.length&&volts[cursor.i+1][0]<=ms)cursor.i++;
+  const v=volts[cursor.i];return v&&ms>=v[0]&&ms-v[0]<=150?v.slice(1):['',''];
+}
+function pidIoutAt(ms,iouts=pidStream.iout,cursor={i:0}){while(cursor.i+1<iouts.length&&iouts[cursor.i+1][0]<=ms)cursor.i++;const v=iouts[cursor.i];return v&&ms>=v[0]&&ms-v[0]<=30?v.slice(1):['','','',''];}
+function pidCsv(){const rows=pidStream.stored.length?pidStream.stored:pidStream.live,cursor={i:0},icursor={i:0};return Object.values(pidStream.used).map(encodePidUsed).join('')+PID_HEADER+'\n'+rows.map(r=>r.concat(pidVoltageAt(r[0],pidStream.voltage,cursor),pidIoutAt(r[0],pidStream.iout,icursor)).join(',')).join('\n')+'\n'+(pidStream.stats?pidStream.stats+'\n':'');}
 function finishPidLive(force=false){
   const active=pidStream.liveCount>0||pidTest.state==='ARMED'||pidTest.state==='STARTED'||pidTest.state==='RUNNING';
   if(!force&&!active)return false;
   pidTest.state='DONE';pidTest.pendingRun=false;pidTest.abortArm=false;
   if(typeof clearTimeout==='function')clearTimeout(pidTest.runTimer);
   pidTestText('实时测试已结束，可以点击“准备下一轮”；停车自动上传已停用。');
+  if([8,9,10].includes(pidTest.action)){
+    const terminal=pidTest.routeTerminal;const title=pidTest.action===10?'夹取测试':pidTest.action===9?'视觉测试':'外环路线';
+    pidTest.state=terminal?.state||'ENDED';
+    pidTestText(terminal?`${title}已结束：${terminal.label}（原因 ${terminal.reason}）；43 列日志已结束，停车后点击“准备下一轮”。`:title+'日志已结束；未收到终态帧，请点击“读取测试状态”确认结果，再准备下一轮。');
+  }
   /* Live-only production sessions close with the ordinary logger END.  A
    * parked-cache PID_END is optional, so completion must not depend on
    * PID_STATS or stored rows. */
   const parkedComplete=pidStream.expected!==null&&pidStream.expected===pidStream.stored.length;
   pidStream.complete=true;pidUpload.active=false;pidUpload.complete=parkedComplete;
   pidUpload.lastAt=performance.now();renderPidUpload();
-  if(pidStream.stored.length){loadPidBurst(pidCsv(),'停车上传_PID_100Hz.csv');estimateDeadzone();}
+  if(pidStream.stored.length)loadPidBurst(pidCsv(),'停车上传_PID_100Hz.csv');
+  if(pidStream.analysis.length||pidStream.stored.length)estimateDeadzone();
   renderPidStream();return true;
 }
 function receivePidLine(line){
+  if(line.startsWith('#BTLOG,RING_DIAG,')){
+    const f=line.trim().split(',');
+    if(f.length===11&&f.slice(4,10).every(v=>v.trim()!==''&&finite(Number(v)))){
+      $('ring-diagnostics').textContent=`相机诊断：${f[3]} · 串口接收${Number(f[4])?'已开启':'未开启'} · 协议状态 ${['空闲','等待启动应答','工作中','等待空闲确认'][Number(f[5])]||f[5]} · 有效帧 ${f[6]} / 错帧 ${f[7]} · 接收故障 ${f[8]} / 发送故障 ${f[9]} · ${f[10]}`;
+    }
+    return true;
+  }
+  if(line.startsWith('#BTLOG,RING,')||line.startsWith('#BTLOG,MATERIAL_STATIC,')){receiveRingLine(line);return true;}
+  if(line.startsWith('#BTLOG,PICK,')){
+    const f=line.trim().split(','),a=f.slice(2).map(Number);
+    if(a.length!==5||!a.every(finite))return true;
+    const [ms,state,step,error,slot]=a;
+    // Enum values below use the actual PickState numeric order.
+    const phases=['待命','复位','准备姿态、等待选盘','升到80 mm','下降到24 mm','夹紧','托盘定位','提升至170 mm并向内旋转','松开放料','托盘归位、机构复位','准备姿态、等待选盘','预闭合并升至175 mm','下降到141 mm','夹紧','提升并向外旋转','下降到24 mm','松开','升降回零','松爪完成后等待500 ms','完成','故障','已取消'];
+    $('pick-status').textContent=`${slot}号盘 · ${phases[step]||'未知阶段'} · 错误码 ${error} · ${(ms/1000).toFixed(1)} s`;
+    if(state>=2){pidTest.routeTerminal={state:['READY','RUNNING','DONE','CANCELLED','TIMEOUT','FAULT'][state],label:state===2?'机械动作完成':state===3?'已取消':state===4?'超时':'故障',reason:error};}
+    return true;
+  }
   if(line.startsWith('#BTLOG,PID_ARMED')){resetPidStream();pidTest.state='ARMED';$('pid-live-status').textContent='已开始：持续 200 Hz 实时，网页持续归档；测试结束直接关闭实时流，不自动补传停车缓存。';if(pidTest.pendingRun){pidTest.pendingRun=false;clearTimeout(pidTest.runTimer);pidTestCommand('RUN',pidTest.action).catch(e=>notify('开始动作失败：'+e.message,true));}else if(pidTest.abortArm){pidTest.abortArm=false;sendPidCommand('STOP').catch(()=>{});}return true;}
   if(line.startsWith('#BTLOG,PID_REJECTED')){pidTest.state='REJECTED';pidTest.pendingRun=false;pidTest.abortArm=false;clearTimeout(pidTest.runTimer);const reason=line.split(',').slice(2).join(',').trim()||'busy_or_not_parked_or_warmup';$('pid-live-status').textContent='启动被拒绝：'+reason+'；请停车、等待开机至少 2 秒，并确认上一轮实时流已结束。';pidTestText('车辆未进入高频采集：'+reason+'。未发送动作，不会让车辆运动。');return true;}
   if(line.startsWith('#BTLOG,PID_TEST,')){const f=line.trim().split(',');const replyId=Number(f[2]);
+    if(ringLive.pending?.id===replyId){
+      const p=ringLive.pending;ringLive.pending=null;clearTimeout(p.timer);pidTest.pendingId=0;pidTest.pendingCommand='';
+      if(p.generation!==ringLive.generation){p.reject(new Error('圆环启动已取消'));return true;}
+      if(f[3]!==p.expected){
+        const help={RING_CAMERA_ERROR:'OpenMV 返回协议错误，未启动；请查看下方相机诊断中的错误名称',RING_CAMERA_TIMEOUT:'OpenMV 在 2 秒内没有确认空闲。查看下方诊断：有效帧为 0 时请核对 USART3、115200 波特率和相机程序；串口错误已尝试恢复',RING_UART_ERROR:'USART3 恢复或发送取消命令失败，请查看相机诊断',RING_CAMERA_NOT_PREPARED:'尚未完成相机空闲握手，请重新点击开始本轮视觉测试',NOT_READY_WARMUP:'开机预热尚未满 18 秒，请等待预热完成再开始',NOT_READY_IMU:'IMU 数据无效或中断，请查看传感器状态',NOT_READY_IMU_BIAS:'IMU 零偏校准尚未完成，请保持车辆静止',NOT_READY_FAULT:'车辆存在故障，请先读取测试状态',NOT_READY_LOGGER:'日志记录尚未就绪，请准备下一轮后重试',NOT_READY_NOT_STATIONARY:'尚未确认零输出和低轮速，请停稳再开始',RING_CALIBRATION_REQUIRED:'缺少有效标定',RING_OUTER_PID_REQUIRED:'X/Y 位置环 Kp 必须大于零；请先读取并设置外环',RING_VISION_NOT_IDLE:'OpenMV 未空闲；确认 USART3 接线和数字圆环程序，等 IDLE 后重试',NOT_READY_PARK_500MS:'停车确认不足 500 ms，请稍后重试',NOT_READY_RUNNING:'车辆仍在测试，请先停止',REJECTED:'车辆拒绝请求，请检查开机预热、停车、IMU 和标定值',MALFORMED:'固件未支持命令或参数格式错误，请烧录新版 PID_Test'};
+        p.reject(new Error(help[f[3]]||f[3]));return true;
+      }
+      if(f[3]==='READY')pidStream.complete=true;
+      if(f[3]==='STARTED'){pidTest.state='STARTED';beginUlogTest(Number(f[6]),f.length>=9?Number(f[7]):null,f.length>=9?Number(f[8]):null);}
+      p.resolve(f);return true;
+    }
     /* Replies carry the request id.  A late reply from a timed-out command
      * must never overwrite the state of the newer command. */
     if(!pidTest.pendingId||replyId!==pidTest.pendingId)return true;
+    /* Older PID_Test firmware accepts only
+     *   @PID TESTCFG <id> <speed> <direction>
+     * and answers MALFORMED when the duration field is present. Retry once
+     * with that legacy form so the button remains usable; the old firmware
+     * necessarily runs its fixed 8-second profile. */
+    if(f[3]==='MALFORMED'&&pidTest.pendingCommand==='CONFIG'&&pidTest.configFallback&&!pidTest.configFallback.legacyTried){
+      const c=pidTest.configFallback;c.legacyTried=true;clearTimeout(pidTest.replyTimer);
+      pidTestText(c.duration===8000?'旧固件格式兼容重试中…':'当前固件不支持自定义时长，已退回旧格式；车辆将使用固定 8 秒。');
+      pidTest.replyTimer=setTimeout(()=>{if(pidTest.pendingCommand==='CONFIG'&&pidTest.pendingId===replyId){pidTest.pendingCommand='';pidTest.pendingId=0;pidTest.configFallback=null;pidTestText('低速设置 2 秒内未收到车辆应答。');}},2000);
+      bt10WriteText(`@PID TESTCFG ${replyId} ${c.speed} ${c.direction}\n`).catch(()=>{if(pidTest.pendingId===replyId){clearTimeout(pidTest.replyTimer);pidTest.pendingCommand='';pidTest.pendingId=0;pidTest.configFallback=null;pidTestText('旧格式兼容重试发送失败，请检查 BT10 连接。');}});
+      return true;
+    }
+    const command=pidTest.pendingCommand;
     clearTimeout(pidTest.replyTimer);pidTest.pendingCommand='';pidTest.pendingId=0;
-    if(f[3]==='REJECTED'||f[3]==='NOT_READY'){pidTest.pendingRun=false;clearTimeout(pidTest.runTimer);}
+    pidTest.configFallback=null;
+    if(f[3]==='REJECTED'||f[3]?.startsWith('NOT_READY')){pidTest.pendingRun=false;clearTimeout(pidTest.runTimer);}
     pidTest.state=f[3]||'UNKNOWN';
+    if(f[3]==='ROUTE_CONFIGURED'&&command==='ROUTE_CONFIG'){
+      $('pid-test-action').value='8';pidTest.action=8;
+      pidTestText('外环路线设置已由车辆确认，已选择动作 8；点击“开始预定动作”。目标方向以启动时车头为准，日志在整车轨迹/波形页面显示。');return true;
+    }
+    if(f[3]==='REJECTED'&&command==='ROUTE_CONFIG'){
+      pidTestText('车辆拒绝外环路线设置；请先停车并点击“准备下一轮”，收到 READY 后再应用路线设置。');return true;
+    }
+    if(f[3]==='STARTED'&&Number(f[6])===8){
+      beginUlogTest(8);
+      pidTestText('外环路线正在运行；在“整车轨迹”和波形小窗查看目标/实测位置、速度。到位或超时后停车，并保存本轮 43 列日志。');return true;
+    }
+    if(Number(f[6])===9&&(command==='STOP'||command==='STATUS'))ringStatus(`车辆测试状态：${f[3]} · 状态码 ${f[4]} · 原因 ${f[5]} · 动作 9；此为车辆应答。`);
+    if([8,9,10].includes(Number(f[6]))&&(command==='STOP'||command==='STATUS')){
+      const terminal=pidRouteResult(Number(f[4]),Number(f[5]));
+      if(terminal){pidTest.action=Number(f[6]);if(pidTest.action===9)terminal.label=!ringLive.simulation&&ringLive.last&&ringLive.last.state===Number(f[4])?ringResult(ringLive.last):'视觉测试终态 '+terminal.state;pidTest.routeTerminal=terminal;finishPidLive(true);return true;}
+    }
     if(f[3]==='STOPPED'||f[3]==='NOT_RUNNING')finishPidLive();
     /* RESET READY means the old live session is no longer open.  This also
      * releases the browser gate when a terminal #BTLOG,END was lost. */
-    if(f[3]==='READY')pidStream.complete=true;
-    pidTestText(`车辆测试状态：${pidTest.state} · 状态码 ${f[4]||'—'} · 原因 ${f[5]||'—'} · 动作 ${f[6]||'—'}`);return true;}
+    if(f[3]==='READY'){pidStream.complete=true;}
+    const resetReasons={NOT_READY:'旧固件未报告具体复位条件；状态码和原因描述的是上一轮测试，请更新固件',NOT_READY_RUNNING:'动作仍在运行，请先强制停车',NOT_READY_IMU:'IMU 数据异常或已超时',NOT_READY_IMU_BIAS:'IMU 零偏校准尚未完成，请保持静止',NOT_READY_FAULT:'当前存在配置、反馈或调度故障',NOT_READY_NOT_STATIONARY:'停车条件未满足：目标、输出须为零且四轮实测速度均低于 10 pulse/s',NOT_READY_PARK_500MS:'停车确认尚不足 500 ms，稍后点击准备下一轮',NOT_READY_REARM:'测试或日志重新设防失败，请检查 USART2 与日志发送状态'};
+    pidTestText(resetReasons[f[3]]?`复位未完成：${resetReasons[f[3]]}。上一轮状态 ${f[4]||'—'} / 原因 ${f[5]||'—'}。`:`车辆测试状态：${pidTest.state} · 状态码 ${f[4]||'—'} · 原因 ${f[5]||'—'} · 动作 ${f[6]||'—'}`);return true;}
   if(line.startsWith('#BTLOG,PID_BEGIN')){pidStream.stored=[];pidStream.complete=false;const announced=line.match(/count=(\d+)/);Object.assign(pidUpload,{active:true,received:0,expected:announced?Number(announced[1]):2000,startedAt:performance.now(),lastAt:performance.now(),rate:0,eta:null,complete:false});renderPidUpload();return true;}
+  if(line.startsWith('#BTLOG,PID_IOUT,')){const raw=line.trim().split(',').slice(2),a=raw.map(Number);if(a.length===6&&raw.every(x=>x.trim()!=='')&&a.every(finite)){pidStream.iout.push([a[1],a[2],a[3],a[4],a[5]]);if(pidStream.iout.length>20000)pidStream.iout.shift();}return true;}
+    if(line.startsWith('#BTLOG,PID_VOLT,')){const raw=line.trim().split(',').slice(2),a=raw.map(Number);if(a.length===4&&raw.every(x=>x.trim()!=='')&&a.every(finite)){pidStream.voltage.push([a[1],a[2],a[3]]);if(pidStream.voltage.length>20000)pidStream.voltage.shift();const now=performance.now();if(now-pidStream.lastDraw>=100){pidStream.lastDraw=now;renderPidStream();}}return true;}
   const live=line.startsWith('#BTLOG,PID_LIVE,'),stored=line.startsWith('#BTLOG,PID,');
   if(live||stored){
     const a=line.split(',').slice(2).map(Number);let row=a;
     if(live){const seq=a.shift();row=a;if(pidStream.lastSeq!==null)pidStream.gaps+=Math.max(0,((seq-pidStream.lastSeq)&65535)-1);pidStream.lastSeq=seq;}
     if(row.length!==13||!row.every(finite))return true;
-    if(live)pidStream.liveCount++;
+    if(live){pidStream.liveCount++;pidStream.analysis.push(row);if(pidStream.analysis.length>30000)pidStream.analysis.shift();}
     const dest=live?pidStream.live:pidStream.stored;dest.push(row);if(dest.length>(live?4000:2000))dest.shift();
     if(stored){pidUpload.active=true;pidUpload.received++;pidUpload.lastAt=performance.now();const elapsed=Math.max(.001,(pidUpload.lastAt-pidUpload.startedAt)/1000);pidUpload.rate=pidUpload.received/elapsed;pidUpload.eta=pidUpload.expected&&pidUpload.rate>0?(pidUpload.expected-pidUpload.received)/pidUpload.rate:null;renderPidUpload();}
     const now=performance.now();if(now-pidStream.lastDraw>=100){pidStream.lastDraw=now;renderPidStream();}
@@ -833,19 +1231,43 @@ function receivePidLine(line){
   if(line==='#BTLOG,END')finishPidLive();
   return false;
 }
+  // Share the same coordinates for tick labels, grid lines and sample curves.
+function pidChartAxes(ctx,lo,hi,digits){
+    const {g,w,h}=ctx,left=78,right=w-14,top=34,bottom=h-30,range=hi-lo;
+    g.save();g.font='12px sans-serif';g.textAlign='right';g.textBaseline='middle';
+    for(let i=0;i<=5;i++){
+      const value=hi-range*i/5,y=top+(bottom-top)*i/5;
+      g.strokeStyle=Math.abs(value)<1e-9?'#60758b':'#26394b';g.lineWidth=1;
+      g.beginPath();g.moveTo(left,y);g.lineTo(right,y);g.stroke();
+      g.fillStyle='#a9bfd4';g.fillText(fmt(Math.abs(value)<1e-9?0:value,digits),left-8,y);
+    }
+    g.strokeStyle='#60758b';g.beginPath();g.moveTo(left,top);g.lineTo(left,bottom);g.stroke();g.restore();
+    return {left,right,top,bottom,y:value=>top+(hi-value)/range*(bottom-top)};
+}
+
+function drawPidVoltageChart(id,volts){
+  const vc=canvasContext(id);if(!vc)return;
+  if(!volts.length){vc.g.fillStyle='#a9bfd4';vc.g.font='12px sans-serif';vc.g.fillText('未记录电压数据；旧日志或未收到电压帧，不能恢复实际电压。',12,18);return;}
+    const {g,h}=vc,t0=volts[0][0],span=Math.max(1,volts.at(-1)[0]-t0),vals=volts.flatMap(v=>v.slice(1)).filter(finite),lo=vals.reduce((a,v)=>Math.min(a,v),0),hi=vals.reduce((a,v)=>Math.max(a,v),1),plot=pidChartAxes(vc,lo,hi,2),last=volts.at(-1);
+    g.fillStyle='#a9bfd4';g.font='12px sans-serif';g.fillText('驱动电压（黄） / 主控电压（青），V · ADC 实际约 10 Hz 更新',12,18);
+    g.fillText('最新帧：驱动 '+fmt(last[1],2)+' V / 主控 '+fmt(last[2],2)+' V · '+fmt(span/1000,2)+' s',12,h-6);
+    [[1,'#fbbf24'],[2,'#38bdf8']].forEach(([col,color])=>{g.strokeStyle=color;g.lineWidth=1.5;g.beginPath();let connected=false;volts.forEach((v,i)=>{if(!finite(v[col])){connected=false;return;}const x=plot.left+(v[0]-t0)/span*(plot.right-plot.left),y=plot.y(v[col]);if(!connected||(i&&v[0]-volts[i-1][0]>150))g.moveTo(x,y);else g.lineTo(x,y);connected=true;});g.stroke();});
+}
 function renderPidStream(){
   const stored=pidStream.stored,rows=stored.length?stored:pidStream.live,wheel=$('pid-live-wheel').value||'fl',wi=WHEELS.indexOf(wheel),base=1+Math.max(0,wi)*3;
   $('pid-live-status').textContent='实时累计 '+pidStream.liveCount+' 帧（图表保留 '+pidStream.live.length+' 帧，完整实收在仓库） · 实时缺口 '+pidStream.gaps+' · CRC 错误 '+pidStream.crc+' · '+(pidStream.complete?'实时流已结束':'实时采集中')+' · 停车自动补传已停用 · '+pidStream.stats;
-  for(const [id,cols,colors,title] of [['pid-live-speed',[base,base+1],['#fbbf24','#38bdf8'],'目标速度（黄） / 实测速度（蓝），pulse/s'],['pid-live-output',[base+2],['#c084fc'],'实际控制输出（含前馈、PID、kick 与限幅）']]){
-    const ctx=canvasContext(id);if(!ctx)continue;const {g,w,h}=ctx;
+  for(const [id,cols,colors,title] of [['pid-live-speed',[base,base+1],['#fbbf24','#38bdf8'],'目标速度（黄） / 实测速度（蓝），pulse/s'],['pid-live-output',[base+2],['#c084fc'],'实际控制输出（含前馈、PID、kick 与限幅），PWM']]){
+    const ctx=canvasContext(id);if(!ctx)continue;const {g,h}=ctx;
     g.fillStyle='#a9bfd4';g.font='12px sans-serif';g.fillText(title,12,18);if(rows.length<2)continue;
-    const t0=rows[0][0],span=Math.max(1,rows.at(-1)[0]-t0),values=rows.flatMap(r=>cols.map(c=>r[c])),lo=Math.min(0,...values),hi=Math.max(1,...values),range=Math.max(1,hi-lo);
-    g.fillText(fmt(lo,1)+' … '+fmt(hi,1)+' · '+fmt(span/1000,2)+' s',12,h-6);
-    cols.forEach((col,k)=>{g.strokeStyle=colors[k];g.lineWidth=1.5;g.beginPath();rows.forEach((r,i)=>{const x=40+(r[0]-t0)/span*(w-54),y=30+(hi-r[col])/range*(h-60);if(i===0||r[0]-rows[i-1][0]>30)g.moveTo(x,y);else g.lineTo(x,y);});g.stroke();});
+    const t0=rows[0][0],span=Math.max(1,rows.at(-1)[0]-t0),values=rows.flatMap(r=>cols.map(c=>r[c])).filter(finite),lo=Math.min(0,...values),hi=Math.max(1,...values),plot=pidChartAxes(ctx,lo,hi,1),last=rows.at(-1);
+    g.fillStyle='#a9bfd4';g.fillText((cols.length===2?'最新帧：目标 '+fmt(last[base],1)+' / 实测 '+fmt(last[base+1],1)+' pulse/s':'最新帧：输出 '+fmt(last[base+2],1)+' PWM')+' · '+fmt(span/1000,2)+' s',12,h-6);
+    cols.forEach((col,k)=>{g.strokeStyle=colors[k];g.lineWidth=1.5;g.beginPath();rows.forEach((r,i)=>{const x=plot.left+(r[0]-t0)/span*(plot.right-plot.left),y=plot.y(r[col]);if(i===0||r[0]-rows[i-1][0]>30)g.moveTo(x,y);else g.lineTo(x,y);});g.stroke();});
   }
+  drawPidVoltageChart('pid-live-voltage',pidStream.voltage);
 }
 function downloadPidStream(){notify('停车自动上传已停用，请使用“下载完整实时 PID CSV”保存网页实时数据。',true);}
 async function sendPidCommand(command){
+  if(command==='START'&&ringLive.busy){notify('圆环启动正在处理中，请勿同时开启高频采集。',true);return;}
   if(command==='START'&&pidOnline.busy){notify('参数操作未结束，请等待读回确认后再开始采集。',true);return;}
   if(!bt10.writeCharacteristic){notify('请先直接连接 BT10；电脑日志源只接收数据。',true);return;}
   /* A fresh manual realtime start supersedes a previous cancelled ARM wait. */
@@ -869,12 +1291,12 @@ function pidWireSelfTest(){
     v.setUint16(34,pidCrc(f.slice(2,34)),true);return f;
   };
   receivePidLine('#BTLOG,PID_ARMED');
-  for(let i=0;i<6000;i++){const f=encode(1,i+1,(i+1)*5);decoder.feed(f.slice(0,7));decoder.feed(f.slice(7,19));decoder.feed(f.slice(19));}
-  receivePidLine('#BTLOG,PID_BEGIN,'+PID_HEADER);
+  for(let i=0;i<6000;i++){const f=encode(1,i+1,(i+1)*5);decoder.feed(f.slice(0,7));decoder.feed(f.slice(7,19));decoder.feed(f.slice(19));if((i+1)%20===0){const vf=new Uint8Array(16),vv=new DataView(vf.buffer);vf.set([165,90,1,3]);vv.setUint16(4,i+1,true);vv.setUint32(6,(i+1)*5,true);vv.setInt16(10,Math.round(1230-20*Math.sin(i/600)),true);vv.setInt16(12,1380,true);vv.setUint16(14,pidCrc(vf.slice(2,14)),true);decoder.feed(vf.slice(0,6));decoder.feed(vf.slice(6));}}
+  receivePidLine('#BTLOG,PID_BEGIN,'+PID_WHEEL_HEADER);
   for(let i=0;i<2000;i++)decoder.feed(encode(2,i,10000+(i+1)*10));
   receivePidLine('#BTLOG,PID_STATS,count=2000,live_drop=0,clipped=0,overrun=0');
   receivePidLine('#BTLOG,PID_END');
-  notify('网页协议自测完成：6000 帧实时数据，模拟连续 30 秒；停车自动补传路径未启用，未经过真实 BT10。');
+  notify('网页协议自测完成：6000 帧实时数据，模拟连续 30 秒及 300 帧电压（非实测）；停车自动补传路径未启用，未经过真实 BT10。');
 }
 function namedChannels(header) {
   const out={...DEFAULT_CHANNELS},norm=s=>String(s||'').toLowerCase().replace(/[\s()\[\]°/.-]+/g,'_');
@@ -1010,8 +1432,22 @@ async function archiveLoad(id){const x=await archiveGet(id);if(x?.text)load(x.te
 function downloadParts(parts,name){const a=document.createElement('a'),url=URL.createObjectURL(new Blob(parts,{type:'text/csv;charset=utf-8'}));a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
 function archiveDownload(id){return archiveQueue(async()=>{await archiveFlushPending();const x=await archiveParts(id??archive.session?.id??archive.lastId);if(!x)return false;downloadParts(x.parts,x.rec.name+'.csv');return true;});}
 function pidLiveParts(parts){
-  const result=[PID_HEADER+'\n'];let remainder='';
-  const convert=line=>{if(line.startsWith('#BTLOG,PID_USED,'))return line+'\n';if(!line.startsWith('#BTLOG,PID_LIVE,'))return '';const a=line.split(',').slice(3);return a.length===13&&a.every(x=>x!==''&&finite(Number(x)))?a.join(',')+'\n':'';};
+  const result=[PID_HEADER+'\n'];let remainder='',voltage=null,iout=null,lastTime=null;
+  const convert=line=>{
+    if(line.startsWith('#BTLOG,PID_USED,'))return line+'\n';
+    if(line.startsWith('#BTLOG,PID_ARMED')||line.startsWith('#BTLOG,BEGIN')||line.startsWith('#BTLOG,END')){voltage=null;iout=null;lastTime=null;return '';}
+    if(line.startsWith('#BTLOG,PID_IOUT,')){
+      const a=line.split(',').slice(2);if(a.length===6&&a.every(x=>x.trim()!==''&&finite(Number(x))))iout=a.slice(1).map(Number);return '';
+    }
+    if(line.startsWith('#BTLOG,PID_VOLT,')){
+      const a=line.split(',').slice(2);if(a.length===4&&a.every(x=>x.trim()!==''&&finite(Number(x))))voltage=a.slice(1).map(Number);return '';
+    }
+    if(!line.startsWith('#BTLOG,PID_LIVE,'))return '';
+    const a=line.split(',').slice(3);if(a.length!==13||!a.every(x=>x!==''&&finite(Number(x))))return '';
+    const ms=Number(a[0]);if(lastTime!==null&&ms<lastTime)voltage=null;lastTime=ms;
+    const v=voltage&&ms>=voltage[0]&&ms-voltage[0]<=150?voltage.slice(1):['',''];const io=iout&&ms>=iout[0]&&ms-iout[0]<=30?iout.slice(1):['','','',''];
+    return a.concat(v,io).join(',')+'\n';
+  };
   for(const part of parts){const lines=(remainder+part).split(/\r?\n/);remainder=lines.pop()||'';const rows=lines.map(convert).join('');if(rows)result.push(rows);}
   if(remainder){const row=convert(remainder);if(row)result.push(row);}
   return result;
@@ -1023,9 +1459,9 @@ function archiveDelete(id){return archiveQueue(async()=>{
 });}
 function archiveClear(){return archiveQueue(async()=>{if(archive.session)return notify('请先结束或断开当前记录，再清空仓库。',true);const db=await archiveOpen();await archiveTransaction(db,['logs','chunks'],tx=>{tx.objectStore('logs').clear();tx.objectStore('chunks').clear();});archive.lastId=null;archiveRender();});}
 const bt10={device:null,characteristic:null,writeCharacteristic:null,decoder:null,ended:false,txWork:Promise.resolve()};
-function bt10WriteText(text){
+function bt10WriteText(text,stillWanted=()=>true){
   const ch=bt10.writeCharacteristic;
-  const result=bt10.txWork.then(async()=>{if(!ch||bt10.writeCharacteristic!==ch)throw new Error('蓝牙写入连接已变化。');const bytes=new TextEncoder().encode(text);for(let i=0;i<bytes.length;i+=20)await ch.writeValueWithResponse(bytes.slice(i,i+20));});
+  const result=bt10.txWork.then(async()=>{if(!stillWanted())throw new Error('命令已取消，不再发送。');if(!ch||bt10.writeCharacteristic!==ch)throw new Error('蓝牙写入连接已变化。');const bytes=new TextEncoder().encode(text);for(let i=0;i<bytes.length;i+=20)await ch.writeValueWithResponse(bytes.slice(i,i+20));});
   bt10.txWork=result.catch(()=>{});return result;
 }
 const serialEcho={port:null,reader:null,writer:null,running:false};
@@ -1089,6 +1525,7 @@ async function connectBt10(){
 }
 function realtimeStatus(text,kind='') { const box=document.querySelector('.realtime-connect'); $('ws-status').textContent=text; box?.classList.toggle('connected',kind==='connected'); box?.classList.toggle('error',kind==='error'); }
 function resetRealtimeSession() {
+  realtime.pending=[];
   pausePlayback(); config.channels={...DEFAULT_CHANNELS}; S.rows=[]; S.name='BT10 实时日志'; S.cur=0;
   Object.assign(S,{times:[],samples:[],points:[],quality:null,segments:[],selectedSegment:null,medianDt:config.dt,gaps:0});
   $('slider').max=0; rebuild(); fitMap(); updateWindow(); renderEvents(); renderQuality(); render();
@@ -1107,7 +1544,14 @@ function flushRealtime() {
 function receiveRealtimeText(text) {
   realtime.buffer+=text;const lines=realtime.buffer.split(/\r?\n/);realtime.buffer=lines.pop()||'';
   for(const line of lines){const raw=line.trim();if(!raw)continue;if(raw.startsWith('#BTLOG,PID_PARAM,')||raw.startsWith('#BTLOG,PID_ERROR,')){receivePidParamLine(raw);continue;}archiveLine(raw+'\n');if(receivePidParamLine(raw))continue;if(receivePidLine(raw))continue;if(/^#BTLOG,END\b/i.test(raw)){realtime.ended=true;archiveFinish(true);realtimeStatus('已收到 END','connected');continue;}if(raw.startsWith('#')||raw.startsWith('//'))continue;
-    try{const parsed=parse(raw+'\n');if(parsed.rows[0])queueRealtimeRow(parsed.rows[0]);}catch(_){/* Ignore partial/status lines from the collector. */}
+    try{const parsed=parse(raw+'\n');if(parsed.rows[0]){
+      const row=parsed.rows[0];
+      if([8,9,10].includes(pidTest.action)&&['STARTED','RUNNING'].includes(pidTest.state)){
+        const terminal=pidRouteResult(row[2],row[6]);
+        if(terminal){if(pidTest.action===10&&row[2]===2)terminal.label='机械动作完成';if(pidTest.action===9)terminal.label=ringResult({state:row[2],mode:ringLive.mode});pidTest.routeTerminal=terminal;}
+      }
+      queueRealtimeRow(row);
+    }}catch(_){/* Ignore partial/status lines from the collector. */}
   }
 }
 function disconnectRealtime() { if(realtime.socket){realtime.socket.onclose=null;realtime.socket.close();realtime.socket=null;}realtime.buffer='';realtime.pending=[];realtimeStatus('电脑日志源未连接；BT10 直连可单独使用');$('ws-connect').textContent='连接电脑日志源'; }
@@ -1414,7 +1858,7 @@ function activateTab(id) {
   document.querySelectorAll('.pane').forEach(p=>p.classList.toggle('active',p.id===id));
   setWavePreview(false);
   if(id==='quality')renderQuality();render();
-  if(id==='pid'){renderPidStream();drawPidModelTrace();renderPidFrequency(S.pidBurst?pidAnalysisContext():null);}
+  if(id==='pid'){renderRing();renderPidStream();drawPidModelTrace();renderPidFrequency(S.pidBurst?pidAnalysisContext():null);}
 }
 function showConfig() {
   $('radius').value=config.radius;$('ppr').value=config.ppr;$('wheelbase').value=config.wheelbase;$('track').value=config.track;$('fallback-dt').value=config.dt;$('omega-mode').value=config.omegaMode;
@@ -1521,6 +1965,9 @@ function init() {
   $('pid-param-axis').onchange=selectPidParamAxis;
   $('pid-param-rollback').onclick=()=>loadPidPreset(true);
   $('pid-param-restore').onclick=()=>loadPidPreset(false);
+  $('pid-outer-read').onclick=()=>readOuterPids();
+  $('pid-outer-zero').onclick=()=>writeOuterPids(true);
+  $('pid-outer-write').onclick=()=>writeOuterPids(false);
   $('pid-motors-fill').onclick=fillAllMotorPid;
   $('pid-motors-current').onclick=()=>loadMotorPidForms('current');
   $('pid-motors-saved').onclick=()=>loadMotorPidForms('saved');
@@ -1534,9 +1981,21 @@ function init() {
   $('pid-live-start').onclick=()=>sendPidCommand('START');
   $('pid-live-stop').onclick=()=>sendPidCommand('STOP');
   $('pid-test-prepare').onclick=pidTestPrepare;
+  $('pid-slow-config').onclick=pidSlowConfig;
+  $('pid-route-config').onclick=pidRouteConfig;
+  $('pick-start').onclick=startPickTest; $('pick-stop').onclick=pidTestStop;
+  $('ring-subject').value='RING';ringLive.subject='RING';$('ring-subject').onchange=switchRingSubject;
+  $('ring-start').onclick=startRingTest; $('ring-stop').onclick=pidTestStop;
+  $('ring-status-read').onclick=pidTestStatus; $('ring-self-test').onclick=ringSelfTest; $('ring-download').onclick=downloadRing;
+  for(const k of ['00','01','10','11']){try{$('ring-j'+k).value=localStorage.getItem(ringStorageKey(k))||'';}catch(_){}$('ring-j'+k).onchange=()=>{try{localStorage.setItem(ringStorageKey(k),$('ring-j'+k).value);}catch(_){}renderRingCalibration();};}
+  for(const p of ['a','b','c']){$('ring-cal-capture-'+p).onclick=()=>captureRingCalibration(p);for(const axis of ['cx','cy'])$('ring-cal-'+p+'-'+axis).oninput=()=>{delete ringCalibration.sources[p];};}
+  $('ring-cal-calculate').onclick=calculateRingCalibration;$('ring-cal-clear').onclick=clearRingCalibration;
+  for(const id of ['ring-target','ring-step','ring-tolerance'])$(id).onchange=renderRingCalibration;
+  $('ring-calibration').open=!validRingMatrix(ringMatrix());renderRingCalibration();
   $('pid-test-run').onclick=pidTestRun;
   $('pid-deadzone-run').onclick=pidDeadzoneRun;
   $('pid-test-stop').onclick=pidTestStop;
+  $('pid-force-stop').onclick=forceStopAndResetPid;
   $('pid-test-status').onclick=pidTestStatus;
   $('pid-live-test').onclick=pidWireSelfTest;
   if($('pid-live-download'))$('pid-live-download').onclick=downloadPidStream;
@@ -1553,7 +2012,7 @@ function init() {
   $('pid-deepseek').onclick=()=>requestDeepSeekAdvice();
   for(const id of ['pid-burst-rate','pid-burst-sat','pid-burst-tol','pid-burst-kp','pid-burst-ki','pid-burst-kd'])$(id).onchange=()=>{if(S.pidBurst&&id!=='pid-burst-kp'&&id!=='pid-burst-ki'&&id!=='pid-burst-kd'){$('pid-burst-analyze').click();}else if(S.pidBurst)renderPidBurst();};
   bindGestures('path','map');bindGestures('strip','wave');
-  window.addEventListener('resize',()=>{drawPath();drawStrip();drawDirection(S.samples[S.cur]);if(S.tab==='pid'){renderPidStream();drawPidModelTrace();renderPidFrequency(S.pidBurst?pidAnalysisContext():null);}});
+  window.addEventListener('resize',()=>{drawPath();drawStrip();drawDirection(S.samples[S.cur]);if(S.tab==='pid'){renderRing();renderPidStream();drawPidModelTrace();renderPidFrequency(S.pidBurst?pidAnalysisContext():null);}});
   if(typeof ResizeObserver!=='undefined'){const observer=new ResizeObserver(()=>{drawPath();drawStrip();});observer.observe($('wave-wrap'));observer.observe($('path').parentElement);}
   fitMap();updateWindow();render();setWavePreview(false);
 }

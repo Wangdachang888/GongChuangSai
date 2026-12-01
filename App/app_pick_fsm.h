@@ -23,6 +23,7 @@ typedef enum
     PICK_REVERSE_HOME_ROTATE,
     PICK_REVERSE_RELEASE,
     PICK_REVERSE_RESET_ZERO,
+    PICK_SLOT_RELEASE_WAIT,
     PICK_DONE,
     PICK_FAULT,
     PICK_ABORTED
@@ -86,6 +87,8 @@ typedef struct
     uint8_t reverse_turntable_started;
     uint8_t forward_cycle_index;
     float reverse_turntable_angle_deg;
+    uint8_t slot_mode; /* Explicit tray selection; PID_Test opts in. */
+    uint8_t slot;
     PickConfig config;
 } PickFsm;
 
@@ -93,6 +96,8 @@ void PickFsm_Init(PickFsm *fsm, const PickConfig *config);
 uint8_t PickFsm_Start(PickFsm *fsm, uint32_t now);
 uint8_t PickFsm_StartReverse(PickFsm *fsm, uint32_t now);
 uint8_t PickFsm_SetReverseTurntableAngle(PickFsm *fsm, float angle_deg);
+uint8_t PickFsm_StartSlot(PickFsm *fsm, uint8_t slot, uint8_t reverse,
+                          uint8_t clockwise, uint32_t now);
 void PickFsm_Reset(PickFsm *fsm, uint32_t now);
 void PickFsm_Poll(PickFsm *fsm, uint32_t now);
 void PickFsm_Abort(PickFsm *fsm);

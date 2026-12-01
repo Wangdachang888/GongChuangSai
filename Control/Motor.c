@@ -138,7 +138,7 @@ const MotorControlInfo *Motor_GetControlInfo(void)
     static const MotorControlInfo info = {
         MOTOR_SPEED_WIN_MS, MOTOR_FF_GAIN, MOTOR_DZ_OUT, MOTOR_FF_MIN_SPD,
         MOTOR_TARGET_RAMP, MOTOR_SLEW, MOTOR_SPD_LPF,
-        MOTOR_KICK_STEP, MOTOR_KICK_MAX, MOTOR_STUCK_RATIO
+        0.0f, 0.0f, 0.0f
     };
     return &info;
 }
@@ -199,6 +199,7 @@ void Motor_Init(Motor_t *motor,
     motor->integral = 0.0f;
     motor->output = 0.0f;
     motor->output_last = 0.0f;
+    Motor_ClearOpenLoop(motor);
     motor->kick = 0.0f;
     motor->acc_cnt = 0;
     motor->acc_ms = 0u;
@@ -215,7 +216,9 @@ void Motor_Init(Motor_t *motor,
     motor->speed_window_ms = MOTOR_SPEED_WIN_MS;
     motor->ff_gain = MOTOR_FF_GAIN;
     motor->deadzone = MOTOR_DZ_OUT;
-    motor->ff_min_speed = MOTOR_FF_MIN_SPD;   /* 积分可承担较大负载 */
+    motor->ff_min_speed = MOTOR_FF_MIN_SPD;
+    motor->open_loop_output = 0.0f;
+    motor->open_loop_enabled = 0u;   /* 积分可承担较大负载 */
 
     /* 启动 PWM */
     HAL_TIM_PWM_Start(pwm_tim1, pwm_ch1);
@@ -239,6 +242,22 @@ void Motor_Init(Motor_t *motor,
 void Motor_SetTargetSpeed(Motor_t *motor, float target_speed)
 {
     motor->target_cmd = target_speed;
+}
+
+void Motor_SetOpenLoopOutput(Motor_t *motor, float output)
+{
+    if (!motor) return;
+    if (output > motor->output_max) output = motor->output_max;
+    if (output < -motor->output_max) output = -motor->output_max;
+    motor->open_loop_output = output;
+    motor->open_loop_enabled = 1u;
+}
+
+void Motor_ClearOpenLoop(Motor_t *motor)
+{
+    if (!motor) return;
+    motor->open_loop_output = 0.0f;
+    motor->open_loop_enabled = 0u;
 }
 
 /**
@@ -302,6 +321,21 @@ void Motor_Update(Motor_t *motor, float dt)
     motor->speed_lpf = motor->speed_lpf * (1.0f - MOTOR_SPD_LPF) + raw * MOTOR_SPD_LPF;
     motor->actual_speed = motor->speed_lpf;
 
+    /* PID_Test open-loop measurement path. It deliberately bypasses target
+     * ramp, feed-forward, integral, kick and slew limiting so each logged
+     * plateau is the requested PWM output. The normal path is unchanged. */
+    if (motor->open_loop_enabled) {
+        motor->target_cmd = 0.0f;
+        motor->target_speed = 0.0f;
+        motor->err = 0.0f;
+        motor->err_last = 0.0f;
+        motor->integral = 0.0f;
+        motor->kick = 0.0f;
+        motor->output = motor->open_loop_output;
+        motor->output_last = motor->output;
+        goto motor_apply_output;
+    }
+
     /* ---------- 2. 目标速度斜坡（去顿挫） ---------- */
     {
         float dmax = MOTOR_TARGET_RAMP * dtm;
@@ -353,6 +387,8 @@ void Motor_Update(Motor_t *motor, float dt)
     }
 
     /* ---------- 4. 抗静摩擦 + 低速不反拖 ---------- */
+    /* KICK disabled: deadzone is evaluated without an adaptive startup term. */
+#if 0
     {
         float sgn = 0.0f;
 
@@ -385,6 +421,8 @@ void Motor_Update(Motor_t *motor, float dt)
         }
     }
 
+#endif
+    motor->kick = 0.0f;
     /* ---------- 5. 限幅 + 变化率限制 ---------- */
     if (motor->output >  motor->output_max) {
         motor->output =  motor->output_max;
@@ -404,6 +442,7 @@ void Motor_Update(Motor_t *motor, float dt)
         motor->output_last = motor->output;
     }
 
+motor_apply_output:
     /* ---------- 6. 映射到 CCR ---------- */
     {
         float duty = motor->output / motor->output_max * (float)motor->motor_dir;
@@ -434,6 +473,10 @@ void Motor_Update(Motor_t *motor, float dt)
  */
 void Motor_Stop(Motor_t *motor)
 {
+    /* A diagnostic open-loop override must never survive a stop.  Otherwise
+     * the next 1 ms scheduler tick could re-apply the last scan plateau after
+     * the test/action has already ended. */
+    Motor_ClearOpenLoop(motor);
     motor->integral = 0.0f;
     motor->err = 0.0f;
     motor->err_last = 0.0f;

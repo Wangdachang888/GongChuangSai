@@ -1,4 +1,5 @@
 #include "vision.h"
+#include "app_mode.h"
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -261,7 +262,8 @@ static void handle_body(VisionContext *vision, char *body, uint32_t now_ms)
             target == vision->job_code) vision->phase = VISION_RUNNING;
         return;
     }
-    if (!strcmp(fields[0], "ACK") && count == 4 && !strcmp(fields[1], "ALIGN")) {
+    if (!strcmp(fields[0], "ACK") && count == 4 &&
+        !strcmp(fields[1], vision->ring.material ? "ALIGN_MATERIAL" : "ALIGN")) {
         if (parse_long(fields[2], &target) && parse_long(fields[3], &session) &&
             Vision_RingActive(vision) && vision->ring.state == VISION_RING_WAIT_ACK &&
             target == vision->ring.target && session == vision->ring.session_id) {
@@ -271,8 +273,14 @@ static void handle_body(VisionContext *vision, char *body, uint32_t now_ms)
         }
         return;
     }
+    if (!strcmp(fields[0], "ACK") && count == 3 && !strcmp(fields[1], "ARRIVED")) {
+        if (vision->ring.state == VISION_RING_WAIT_IDLE &&
+            parse_long(fields[2], &session) && session == vision->ring.session_id)
+            vision->ring.arrived_ack = 1U;
+        return;
+    }
     if (!strcmp(fields[0], "POS") && count == 7) {
-        if (vision->phase != VISION_RUNNING || !parse_long(fields[2], &target) ||
+        if (Vision_RingActive(vision) || vision->phase != VISION_RUNNING || !parse_long(fields[2], &target) ||
             !parse_long(fields[3], &dx) || !parse_long(fields[4], &dy) ||
             !parse_long(fields[5], &cx) || !parse_long(fields[6], &cy) ||
             !valid_position(dx, dy, cx, cy)) return;
@@ -291,16 +299,20 @@ static void handle_body(VisionContext *vision, char *body, uint32_t now_ms)
         vision->result = VISION_RESULT_AREA_OK;
         return;
     }
-    if (!strcmp(fields[0], "POS") && count == 9 && !strcmp(fields[1], "RING")) {
+    if (!strcmp(fields[0], "POS") && count == 9 &&
+        !strcmp(fields[1], vision->ring.material ? "MATERIAL_STATIC" : "RING")) {
         if (!parse_long(fields[2], &target) || !parse_long(fields[3], &dx) ||
             !parse_long(fields[4], &dy) || !parse_long(fields[5], &cx) ||
             !parse_long(fields[6], &cy) || !parse_long(fields[7], &session) ||
-            !parse_long(fields[8], &step) || !ring_target_valid(target) ||
+            !parse_long(fields[8], &step) || target < 1L ||
+            target > (vision->ring.material ? 6L : 3L) ||
             !valid_position(dx, dy, cx, cy) || !Vision_RingActive(vision) ||
             vision->ring.state != VISION_RING_WAIT_POS ||
             target != vision->ring.target || session != vision->ring.session_id ||
             step != vision->ring.step_id) return;
         accept_position(vision, fields[1], target, dx, dy, cx, cy, now_ms);
+        vision->ring.observation_lost = 0U;
+        vision->wait_reason[0] = '\0';
         vision->ring.state = VISION_RING_CALCULATE;
         return;
     }
@@ -321,7 +333,8 @@ static void handle_body(VisionContext *vision, char *body, uint32_t now_ms)
     }
     if (!strcmp(fields[0], "ARRIVED") && count == 5 &&
         !strcmp(fields[1], "MATERIAL")) {
-        if (vision->phase != VISION_RUNNING || !parse_long(fields[2], &target) ||
+        if (Vision_RingActive(vision) || vision->phase != VISION_RUNNING ||
+            !parse_long(fields[2], &target) ||
             !parse_long(fields[3], &dx) || !parse_long(fields[4], &dy) ||
             target != 0L || !valid_position(dx, dy, 0L, 0L)) return;
         accept_position(vision, fields[1], target, dx, dy, 0L, 0L, now_ms);
@@ -331,6 +344,21 @@ static void handle_body(VisionContext *vision, char *body, uint32_t now_ms)
     }
     if (!strcmp(fields[0], "LOST") && count >= 2) {
         copy_text(vision->wait_reason, sizeof(vision->wait_reason), fields[1]);
+        /* Telemetry has its own copy of the last used position. Preserve an
+         * explicit loss flag until the next matching POS invalidates that copy. */
+        if (Vision_RingActive(vision) &&
+            !strcmp(fields[1], vision->ring.material ? "MATERIAL_STATIC" : "RING") &&
+            ((vision->ring.material && count == 5 &&
+              parse_long(fields[3], &session) && session == vision->ring.session_id &&
+              parse_long(fields[4], &step) && step == vision->ring.step_id) ||
+             (!vision->ring.material && count == 3)) &&
+            parse_long(fields[2], &target) && target == vision->ring.target) {
+            vision->ring.observation_lost = 1U;
+            vision->ring.good_count = 0U;
+            vision->pos.valid = 0U;
+            if (vision->ring.state == VISION_RING_CALCULATE)
+                ring_fail(vision, "RING_TARGET_LOST");
+        }
         return;
     }
     if (!strcmp(fields[0], "ERR") && count >= 2) {
@@ -348,10 +376,23 @@ static void handle_body(VisionContext *vision, char *body, uint32_t now_ms)
         else vision->phase = VISION_WAIT_IDLE;
         return;
     }
+    /* CANCEL of an already idle OpenMV responds ACK,IDLE rather than IDLE. */
+    if (!strcmp(fields[0], "ACK") && count == 2 && !strcmp(fields[1],"IDLE") &&
+        vision->phase == VISION_WAIT_IDLE && !Vision_RingActive(vision)) {
+        vision->phase = VISION_IDLE;
+        return;
+    }
     if (!strcmp(fields[0], "IDLE") && count == 1) {
         if (vision->ring.state == VISION_RING_WAIT_IDLE) {
+            if (!vision->ring.arrived_ack) {
+                ring_fail(vision, "RING_ARRIVED_UNCONFIRMED");
+                return;
+            }
             vision->ring.state = VISION_RING_SUCCESS;
             vision->result = VISION_RESULT_ARRIVED;
+        } else if (Vision_RingActive(vision)) {
+            ring_fail(vision, "RING_UNEXPECTED_IDLE");
+            return;
         }
         vision->phase = VISION_IDLE;
         return;
@@ -637,7 +678,33 @@ int Vision_Cancel(VisionContext *vision)
         vision->phase = VISION_WAIT_IDLE;
         stop_vehicle(vision);
     }
+    vision->phase = VISION_WAIT_IDLE;
+    vision->last_probe_ms = HAL_GetTick();
     return 1;
+}
+
+int Vision_PrepareRing(VisionContext *vision)
+{
+    if (vision == NULL || Vision_RingActive(vision)) return 0;
+#if APP_PID_TEST_ENABLE
+    /* Only the parked diagnostic caller may recover the shared UART here.
+     * USART3 uses IT, not DMA: abort clears IRQ/state without waiting for I/O. */
+    if (vision == s_uart_vision &&
+        (!vision->ready || vision->rx_fault || vision->tx_fault)) {
+        if (HAL_UART_Abort(&huart3) != HAL_OK) return 0;
+        __HAL_UART_CLEAR_OREFLAG(&huart3);
+        vision->tx_head = vision->tx_tail = vision->tx_active = 0U;
+        if (!Vision_UartInit(vision)) return 0;
+    }
+#endif
+    if (!vision->ready) return 0;
+    /* RX armed is not proof that OpenMV is idle. Even after an MCU reset the
+     * camera can still be running the old job; require a real CANCEL reply. */
+    vision->ring.state = VISION_RING_ERROR;
+    vision->last_error[0] = '\0';
+    vision->phase = VISION_WAIT_IDLE;
+    vision->last_probe_ms = HAL_GetTick();
+    return Vision_Cancel(vision);
 }
 
 int Vision_Reset(VisionContext *vision)
@@ -703,25 +770,32 @@ void Vision_SetStop(VisionContext *vision, VisionStop stop, void *user)
     vision->user = user;
 }
 
-int Vision_StartRingAlign(VisionContext *vision, uint8_t target, uint32_t now_ms)
+static int start_visual_align(VisionContext *vision, uint8_t target, uint32_t now_ms,
+                              uint8_t material)
 {
     char body[40];
     int written;
-    if (vision == NULL || !vision->ready || !ring_target_valid(target) ||
+    if (vision == NULL || !vision->ready ||
+        (material ? (target < 1U || target > 6U) : !ring_target_valid(target)) ||
         vision->phase != VISION_IDLE || Vision_RingActive(vision)) return 0;
     if (vision->ring.session_id == 0U || vision->ring.session_id == 65535U)
         vision->ring.session_id = 1U;
     else vision->ring.session_id++;
     vision->ring.target = target;
+    vision->ring.material = material;
     vision->ring.step_id = 0U;
     vision->ring.good_count = 0U;
+    vision->ring.observation_lost = 0U;
+    vision->ring.arrived_ack = 0U;
     vision->ring.started_ms = now_ms;
     vision->ring.step_started_ms = now_ms;
+    vision->last_error[0] = '\0';
     vision->ring.state = VISION_RING_WAIT_ACK;
     vision->phase = VISION_WAIT_ACK;
     vision->result = VISION_RESULT_NONE;
     vision->pos.valid = 0U;
-    written = snprintf(body, sizeof(body), "ALIGN,%u,%u", (unsigned)target,
+    written = snprintf(body, sizeof(body), "%s,%u,%u",
+                       material ? "ALIGN_MATERIAL" : "ALIGN", (unsigned)target,
                        (unsigned)vision->ring.session_id);
     if (written <= 0 || written >= (int)sizeof(body) || !Vision_SendBody(vision, body)) {
         ring_fail(vision, "ALIGN_SEND");
@@ -729,6 +803,12 @@ int Vision_StartRingAlign(VisionContext *vision, uint8_t target, uint32_t now_ms
     }
     return 1;
 }
+
+int Vision_StartRingAlign(VisionContext *vision, uint8_t target, uint32_t now_ms)
+{ return start_visual_align(vision, target, now_ms, 0U); }
+
+int Vision_StartMaterialAlign(VisionContext *vision, uint8_t color, uint32_t now_ms)
+{ return start_visual_align(vision, color, now_ms, 1U); }
 
 VisionRingState Vision_GetRingState(const VisionContext *vision)
 {
@@ -784,6 +864,7 @@ void Vision_RingMarkMoving(VisionContext *vision, uint32_t now_ms)
 {
     if (vision == NULL || vision->ring.state != VISION_RING_CALCULATE) return;
     vision->ring.step_started_ms = now_ms;
+    vision->ring.good_count = 0U;
     vision->ring.state = VISION_RING_MOVING;
     vision->pos.valid = 0U;
 }
@@ -813,6 +894,12 @@ uint8_t Vision_RingMarkStepDone(VisionContext *vision, uint32_t now_ms)
     return send_ring_step(vision, now_ms, 1U);
 }
 
+uint8_t Vision_RingObserveNext(VisionContext *vision, uint32_t now_ms)
+{
+    if (vision == NULL || vision->ring.state != VISION_RING_CALCULATE) return 0U;
+    return send_ring_step(vision, now_ms, 0U);
+}
+
 uint8_t Vision_RingMarkStable(VisionContext *vision, uint32_t now_ms)
 {
     char body[64];
@@ -821,7 +908,8 @@ uint8_t Vision_RingMarkStable(VisionContext *vision, uint32_t now_ms)
     vision->ring.good_count++;
     if (vision->ring.good_count < VISION_RING_STABLE_COUNT)
         return send_ring_step(vision, now_ms, 0U);
-    written = snprintf(body, sizeof(body), "ARRIVED,RING,%u,%d,%d,%u,%u",
+    written = snprintf(body, sizeof(body), "ARRIVED,%s,%u,%d,%d,%u,%u",
+                       vision->ring.material ? "MATERIAL_STATIC" : "RING",
                        (unsigned)vision->ring.target, (int)vision->pos.dx,
                        (int)vision->pos.dy, (unsigned)vision->ring.session_id,
                        (unsigned)vision->ring.good_count);
@@ -831,6 +919,8 @@ uint8_t Vision_RingMarkStable(VisionContext *vision, uint32_t now_ms)
         return 0U;
     }
     vision->ring.state = VISION_RING_WAIT_IDLE;
+    vision->ring.step_started_ms = now_ms;
+    vision->ring.arrived_ack = 0U;
     vision->phase = VISION_WAIT_IDLE;
     vision->pos.valid = 0U;
     return 1U;
@@ -849,7 +939,18 @@ void Vision_RingFail(VisionContext *vision, const char *reason)
 void Vision_Poll(VisionContext *vision, uint32_t now_ms)
 {
     if (vision == NULL) return;
+    /* Fault flags are set in IRQ context; stop via the existing callback here
+     * before queued feedback can schedule another movement. */
+    if (Vision_RingActive(vision) && (vision->rx_fault || vision->tx_fault))
+        ring_fail(vision, vision->rx_fault ? "RING_RX_FAULT" : "RING_TX_FAULT");
     drain_rx(vision, now_ms);
+    /* Retry a lost CANCEL/idle acknowledgement, but never during a new job. */
+    if (vision->ready && vision->phase == VISION_WAIT_IDLE &&
+        vision->ring.state == VISION_RING_ERROR &&
+        (uint32_t)(now_ms - vision->last_probe_ms) >= 1000U) {
+        vision->last_probe_ms = now_ms;
+        (void)Vision_SendBody(vision, "CANCEL");
+    }
     if (!vision->ready && (uint32_t)(now_ms - vision->last_probe_ms) >= 1000U) {
         vision->last_probe_ms = now_ms;
         (void)Vision_SendBody(vision, "STATUS");

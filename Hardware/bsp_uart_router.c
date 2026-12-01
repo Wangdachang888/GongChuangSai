@@ -15,7 +15,7 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 #if defined(USART2)
     if (huart && huart == ULog_GetHandle()) { ULog_RxCpltCallback(); return; }
 #endif
-#if APP_RUN_MODE == APP_MODE_RACE
+#if APP_RUN_MODE == APP_MODE_RACE || APP_PID_TEST_ENABLE
     Vision_RxCpltCallback(huart);
 #elif (APP_D36_UART_CMD_ENABLE != 0) && !APP_PID_TEST_ENABLE
     D36Cmd_RxCpltCallback(huart);
@@ -29,7 +29,7 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
 #if defined(USART2)
     if (huart && huart == ULog_GetHandle()) { ULog_ErrorCallback(); return; }
 #endif
-#if APP_RUN_MODE == APP_MODE_RACE
+#if APP_RUN_MODE == APP_MODE_RACE || APP_PID_TEST_ENABLE
     Vision_ErrorCallback(huart);
 #elif (APP_D36_UART_CMD_ENABLE != 0) && !APP_PID_TEST_ENABLE
     D36Cmd_ErrorCallback(huart);
@@ -46,7 +46,7 @@ void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
         return;
     }
 #endif
-#if APP_RUN_MODE == APP_MODE_RACE
+#if APP_RUN_MODE == APP_MODE_RACE || APP_PID_TEST_ENABLE
     Vision_TxCpltCallback(huart);
 #else
     (void)huart;

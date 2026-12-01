@@ -29,6 +29,7 @@ class Job:
         self.align_session = 0
         self.align_step = 0
         self.align_wait_done = False
+        self.align_sample_after = now
 
     def observed(self, dx, dy, identity=None):
         # Do not accumulate samples from different objects of the same color.
@@ -112,7 +113,7 @@ def camera_create():
 
 def camera_mode(cam, mode):
     # Preserve the latest source camera settings.
-    color = mode in ('MATERIAL', 'BLUE', 'RING', 'RING_ALIGN', 'AREA', 'MATERIAL_ALIGN', 'MATERIAL_PICK')
+    color = mode in ('MATERIAL', 'BLUE', 'RING', 'RING_ALIGN', 'AREA', 'MATERIAL_ALIGN', 'MATERIAL_PICK', 'MATERIAL_STATIC_ALIGN')
     cam.pixformat(csi.RGB565 if color else csi.GRAYSCALE)
     cam.framesize(csi.QVGA)
     cam.snapshot(time=350)
@@ -145,6 +146,21 @@ def choose_ring(rings, target, now):
                and time.ticks_diff(now, t.last_measured) < 700
                and t.voted_digit(now) == target]
     return matches[0] if len(matches) == 1 else None
+
+
+def choose_static_material(tracker, job):
+    # Lock one colour AND one identity. Camera motion does not imply that the
+    # world-fixed block is moving; do not require the image tracker's S state.
+    matches = [t for t in tracker.items if t.seen and t.label == job.target]
+    if len(matches) > 1:
+        raise ValueError('MATERIAL_AMBIGUOUS')
+    if not matches or matches[0].fresh_hits < 3:
+        return None
+    t = matches[0]
+    if job.track_id is not None and job.track_id != t.id:
+        raise ValueError('MATERIAL_TARGET_CHANGED')
+    job.track_id = t.id
+    return t
 
 
 def main():
@@ -274,7 +290,7 @@ def main():
                         area.reset()
                         serial.send('ACK', 'AREA_RESET')
                 elif command == 'STEP_DONE' and len(packet) == 3:
-                    if (job is None or job.kind != 'RING_ALIGN' or
+                    if (job is None or job.kind not in ('RING_ALIGN', 'MATERIAL_STATIC_ALIGN') or
                             not job.align_wait_done):
                         serial.send('ERR', 'NO_ALIGN_STEP')
                         continue
@@ -285,42 +301,58 @@ def main():
                         continue
                     job.align_wait_done = False
                     job.align_step += 1
-                    job.last_measure_stamp = None
+                    # RingFinder skips detection frames and keeps its tracks.
+                    # Only a measurement acquired AFTER this stopped-step
+                    # request may drive the next correction/stability count.
+                    job.align_sample_after = time.ticks_ms()
                     serial.send('ACK', 'STEP_DONE', step)
                 elif command == 'ARRIVED' and len(packet) == 7:
-                    if job is None or job.kind != 'RING_ALIGN':
+                    if job is None or job.kind not in ('RING_ALIGN', 'MATERIAL_STATIC_ALIGN'):
                         serial.send('ERR', 'NO_ALIGN_JOB')
                         continue
                     target = int(packet[2])
                     session = int(packet[5])
-                    if (target != job.target or session != job.align_session or
+                    expected_kind = 'RING' if job.kind == 'RING_ALIGN' else 'MATERIAL_STATIC'
+                    if (packet[1] != expected_kind or target != job.target or session != job.align_session or
                             int(packet[6]) < 1):
                         serial.send('ERR', 'ALIGN_SESSION')
                         continue
                     serial.send('ACK', 'ARRIVED', session)
                     idle()
-                elif command == 'ALIGN' and len(packet) == 3:
+                elif command in ('ALIGN', 'ALIGN_MATERIAL') and len(packet) == 3:
                     if job is not None or pick_pending is not None:
                         serial.send('ERR', 'BUSY')
                         continue
                     target = int(packet[1])
                     session = int(packet[2])
-                    if target not in (1, 2, 3) or not (1 <= session <= 65535):
+                    material = command == 'ALIGN_MATERIAL'
+                    if not (1 <= target <= (6 if material else 3)) or not (1 <= session <= 65535):
                         serial.send('ERR', 'ALIGN_FORMAT')
                         continue
-                    new_job = Job('RING_ALIGN', target, C.JOB_TOL_X_PX,
+                    kind = 'MATERIAL_STATIC_ALIGN' if material else 'RING_ALIGN'
+                    new_job = Job(kind, target, C.JOB_TOL_X_PX,
                                   C.JOB_TOL_Y_PX, now,
                                   C.ALIGN_JOB_TIMEOUT_MS, 1)
                     new_job.align_session = session
                     new_job.align_step = 0
                     new_job.align_wait_done = False
-                    if active_camera_mode != 'RING_ALIGN':
-                        camera_mode(cam, 'RING_ALIGN')
-                        active_camera_mode = 'RING_ALIGN'
-                    rings.reset()
+                    if active_camera_mode != kind:
+                        try:
+                            camera_mode(cam, kind)
+                        except Exception:
+                            if not material:
+                                raise
+                            serial.send('ERR', 'MATERIAL_CAMERA_FAILED')
+                            idle()
+                            continue
+                        active_camera_mode = kind
+                    if material:
+                        material_tracker.clear()
+                    else:
+                        rings.reset()
                     frame = 0
                     job = new_job
-                    serial.send('ACK', 'ALIGN', target, session)
+                    serial.send('ACK', command, target, session)
                 elif (command == 'ACK' and len(packet) == 3 and
                       packet[1] == 'QR'):
                     if (job is None or job.kind != 'QR' or
@@ -411,7 +443,14 @@ def main():
             idle()
             continue
 
-        img = cam.snapshot()
+        try:
+            img = cam.snapshot()
+        except Exception:
+            if job.kind != 'MATERIAL_STATIC_ALIGN':
+                raise
+            serial.send('ERR', 'MATERIAL_CAMERA_FAILED')
+            idle()
+            continue
         now = time.ticks_ms()
         frame += 1
         observed = None  # (dx,dy,px,py,identity); only real current-frame sightings
@@ -516,10 +555,50 @@ def main():
                 material_tracker.clear()
             del gray
 
+        elif job.kind == 'MATERIAL_STATIC_ALIGN':
+            gray = None
+            try:
+                gray = img.to_grayscale(copy=True)
+                detections = U.material_candidates(img, gray, None, static_test=True)
+                # The existing tracker holds three objects. Other colours must
+                # not occupy its slots and hide the requested static target.
+                detections = [d for d in detections if d[0] == job.target]
+                now = time.ticks_ms()
+                material_tracker.update(detections, now)
+            except Exception:
+                # Detector/allocation failure must leave a responsive idle camera.
+                serial.send('ERR', 'MATERIAL_DETECT_FAILED')
+                idle()
+                continue
+            finally:
+                del gray
+            try:
+                t = choose_static_material(material_tracker, job)
+            except ValueError as exc:
+                serial.send('ERR', str(exc))
+                idle()
+                continue
+            if (t is not None and not job.align_wait_done and
+                    time.ticks_diff(now, job.align_sample_after) > 0):
+                px, py = int(round(t.measured_x)), int(round(t.measured_y))
+                serial.send('POS', 'MATERIAL_STATIC', job.target,
+                            px-int(C.CX_PX), py-int(C.CY_PX), px, py,
+                            job.align_session, job.align_step)
+                job.align_wait_done = True
+                job.last_pos = now
+            elif (t is None and
+                    time.ticks_diff(now, job.last_lost) >= C.JOB_LOST_PERIOD_MS):
+                serial.send('LOST', 'MATERIAL_STATIC', job.target,
+                            job.align_session, job.align_step)
+                job.last_lost = now
+            continue
+
         elif job.kind == 'RING_ALIGN':
             rings.process(img)
+            now = time.ticks_ms()
             ring = choose_ring(rings, job.target, now)
             if (ring is not None and not job.align_wait_done and
+                    time.ticks_diff(ring.last_measured, job.align_sample_after) > 0 and
                     ring.last_measured != job.last_measure_stamp):
                 job.last_measure_stamp = ring.last_measured
                 px = int(round(ring.x.x))

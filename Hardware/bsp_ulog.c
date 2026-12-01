@@ -89,6 +89,12 @@ typedef struct { uint32_t ms; int16_t value[12]; } PidPacked;
 typedef char PidPackedSizeCheck[(sizeof(PidPacked)==28u)?1:-1];
 static volatile PidPacked s_pid_records[ULOG_PID_BURST_CAPACITY];
 static volatile PidPacked s_pid_latest;
+typedef struct { uint32_t ms; int16_t driver_cv; int16_t board_cv; uint16_t sequence; } PidVoltageLatest;
+static volatile PidVoltageLatest s_pid_voltage_latest;
+static uint16_t s_pid_voltage_sent_sequence;
+typedef struct { uint32_t ms; int16_t value[4]; uint16_t sequence; } PidIoutLatest;
+static volatile PidIoutLatest s_pid_iout_latest;
+static uint16_t s_pid_iout_sent_sequence;
 static volatile uint16_t s_pid_count, s_pid_sequence, s_pid_write_index;
 static volatile uint32_t s_pid_overwritten;
 static uint16_t s_pid_upload_index, s_pid_rt_sequence;
@@ -165,6 +171,13 @@ uint8_t ULog_TakePidTestRequest(ULogPidTestRequest *request)
 void ULog_ReplyPidTest(uint32_t id, const char *status, uint8_t state,
                        uint8_t reason, uint8_t action)
 {
+    ULog_ReplyPidTestSession(id,status,state,reason,action,0U,0U);
+}
+
+void ULog_ReplyPidTestSession(uint32_t id, const char *status, uint8_t state,
+                              uint8_t reason, uint8_t action,
+                              uint16_t session, uint32_t started_ms)
+{
 #if (ULOG_PID_BURST_ENABLE != 0)
     int n;
     if (!status) status = "ERROR";
@@ -172,12 +185,17 @@ void ULog_ReplyPidTest(uint32_t id, const char *status, uint8_t state,
      * best-effort write loses RESET/STARTED replies whenever the ordinary
      * logger has temporarily filled the 230400-baud queue. */
     if (s_pid_test_reply_len) return;
-    n = snprintf(s_pid_test_reply, sizeof(s_pid_test_reply), "#BTLOG,PID_TEST,%lu,%s,%u,%u,%u\r\n",
+    if (session) n = snprintf(s_pid_test_reply, sizeof(s_pid_test_reply),
+                 "#BTLOG,PID_TEST,%lu,%s,%u,%u,%u,%u,%lu\r\n",
+                 (unsigned long)id,status,(unsigned)state,(unsigned)reason,
+                 (unsigned)action,(unsigned)session,(unsigned long)started_ms);
+    else n = snprintf(s_pid_test_reply, sizeof(s_pid_test_reply), "#BTLOG,PID_TEST,%lu,%s,%u,%u,%u\r\n",
                  (unsigned long)id, status, (unsigned)state,
                  (unsigned)reason, (unsigned)action);
     if (n > 0 && (size_t)n < sizeof(s_pid_test_reply)) s_pid_test_reply_len=(uint16_t)n;
 #else
     (void)id; (void)status; (void)state; (void)reason; (void)action;
+    (void)session; (void)started_ms;
 #endif
 }
 
@@ -338,6 +356,15 @@ uint8_t ULog_PidBurstStart(void)
     s_pid_count = 0u; s_pid_upload_index = 0u; s_pid_write_index = 0u;
     s_pid_overwritten = 0u;
     s_pid_sequence = 0u; s_pid_rt_sequence = 0u; s_pid_div = 0u;
+    s_pid_voltage_latest.ms = 0u;
+    s_pid_voltage_latest.driver_cv = 0;
+    s_pid_voltage_latest.board_cv = 0;
+    s_pid_voltage_latest.sequence = 0u;
+    s_pid_voltage_sent_sequence = 0u;
+    s_pid_iout_latest.ms = 0u;
+    for (unsigned i=0u;i<4u;++i) s_pid_iout_latest.value[i]=0;
+    s_pid_iout_latest.sequence = 0u;
+    s_pid_iout_sent_sequence = 0u;
     g_ulog_pid_burst_overrun = 0u; g_ulog_pid_realtime_dropped = 0u;
     g_ulog_pid_quantized_clipped = 0u;
     s_pid_fault_reported = 0u; s_pid_upload_started = 0u;
@@ -419,6 +446,26 @@ void ULog_PidBurstSampleIsr(const ULogPidSample *sample)
     p.value[9] = pid_quantize(sample->rr_target);
     p.value[10] = pid_quantize(sample->rr_actual);
     p.value[11] = pid_quantize(sample->rr_output);
+    /* Voltage is kept separately from the 28-byte rolling wheel record so
+     * the existing 56 KB cache and 36-byte PID wire frame stay compatible. */
+    if (isfinite(sample->driver_voltage) && isfinite(sample->board_voltage)) {
+        float dv = sample->driver_voltage * 100.0f;
+        float bv = sample->board_voltage * 100.0f;
+        if (dv > 32767.0f) dv = 32767.0f;
+        if (dv < -32768.0f) dv = -32768.0f;
+        if (bv > 32767.0f) bv = 32767.0f;
+        if (bv < -32768.0f) bv = -32768.0f;
+        s_pid_voltage_latest.ms = p.ms;
+        s_pid_voltage_latest.driver_cv = (int16_t)(dv >= 0.0f ? dv + 0.5f : dv - 0.5f);
+        s_pid_voltage_latest.board_cv = (int16_t)(bv >= 0.0f ? bv + 0.5f : bv - 0.5f);
+        s_pid_voltage_latest.sequence = s_pid_sequence;
+    }
+    s_pid_iout_latest.ms = p.ms;
+    s_pid_iout_latest.value[0] = pid_quantize(sample->fl_i_out);
+    s_pid_iout_latest.value[1] = pid_quantize(sample->fr_i_out);
+    s_pid_iout_latest.value[2] = pid_quantize(sample->rl_i_out);
+    s_pid_iout_latest.value[3] = pid_quantize(sample->rr_i_out);
+    s_pid_iout_latest.sequence = s_pid_sequence;
     s_pid_latest = p;
     s_pid_sequence++;
     if (s_pid_div == 10u) {
@@ -464,6 +511,34 @@ static uint8_t pid_send(const PidPacked *p, uint8_t kind, uint16_t seq)
     }
     crc=pid_crc(f+2,32u); f[34]=(uint8_t)crc; f[35]=(uint8_t)(crc>>8);
     return ulog_try_write(f,sizeof(f),1024u); /* reserve room for ULog43 */
+}
+
+/* 16-byte LE voltage frame: A5 5A 01 kind=3, seq:u16, ms:u32,
+ * driver/board centivolts:i16, CRC16-CCITT (bytes 2..13):u16. */
+static uint8_t pid_send_voltage(const PidVoltageLatest *v)
+{
+    uint8_t f[16]; uint16_t crc;
+    f[0]=0xa5u; f[1]=0x5au; f[2]=1u; f[3]=3u;
+    f[4]=(uint8_t)v->sequence; f[5]=(uint8_t)(v->sequence>>8);
+    f[6]=(uint8_t)v->ms; f[7]=(uint8_t)(v->ms>>8);
+    f[8]=(uint8_t)(v->ms>>16); f[9]=(uint8_t)(v->ms>>24);
+    f[10]=(uint8_t)v->driver_cv; f[11]=(uint8_t)(v->driver_cv>>8);
+    f[12]=(uint8_t)v->board_cv; f[13]=(uint8_t)(v->board_cv>>8);
+    crc=pid_crc(f+2,12u); f[14]=(uint8_t)crc; f[15]=(uint8_t)(crc>>8);
+    return ulog_try_write(f,sizeof(f),1024u);
+}
+
+/* 20-byte LE I-term frame: kind=4, four PWM I-term outputs at scale 0.1. */
+static uint8_t pid_send_iout(const PidIoutLatest *v)
+{
+    uint8_t f[20]; uint16_t crc; unsigned i;
+    f[0]=0xa5u; f[1]=0x5au; f[2]=1u; f[3]=4u;
+    f[4]=(uint8_t)v->sequence; f[5]=(uint8_t)(v->sequence>>8);
+    f[6]=(uint8_t)v->ms; f[7]=(uint8_t)(v->ms>>8);
+    f[8]=(uint8_t)(v->ms>>16); f[9]=(uint8_t)(v->ms>>24);
+    for(i=0u;i<4u;++i){uint16_t x=(uint16_t)v->value[i];f[10u+2u*i]=(uint8_t)x;f[11u+2u*i]=(uint8_t)(x>>8);}
+    crc=pid_crc(f+2,16u);f[18]=(uint8_t)crc;f[19]=(uint8_t)(crc>>8);
+    return ulog_try_write(f,sizeof(f),1024u);
 }
 
 static const char *const s_param_axes[7]={"FL","FR","RL","RR","X","Y","TH"};
@@ -578,16 +653,33 @@ static void pid_commands(void)
                         else ulog_queue_pid_rejection("busy");
                     }
                 } else if (!strcmp(s_rx_line,"@PID STOP")) ULog_PidBurstStop();
-                else if (!strncmp(s_rx_line,"@PID TEST",9u)) {
-                    char *tokens[5], *p; unsigned n=0u; uint32_t id=0u, action=0u;
-                    for (p=strtok(s_rx_line," ");p && n<5u;p=strtok(0," ")) tokens[n++]=p;
-                    if ((n==4u && !strcmp(tokens[1],"TEST")) ||
+                else if (!strncmp(s_rx_line,"@PID TEST",9u) ||
+                         !strncmp(s_rx_line,"@PID ROUTE",10u)) {
+                    char *tokens[8], *p; unsigned n=0u; uint32_t id=0u, action=0u;
+                    uint32_t speed_cmps=0u, direction=0u, duration_ms=8000u, distance_cm=0u;
+                    for (p=strtok(s_rx_line," ");p && n<8u;p=strtok(0," ")) tokens[n++]=p;
+                    if ((n>=5u && n<=6u && !strcmp(tokens[1],"TESTCFG")) ||
+                        (n==7u && !strcmp(tokens[1],"ROUTECFG")) ||
+                        (n==4u && !strcmp(tokens[1],"TEST")) ||
                         (n==3u && (!strcmp(tokens[1],"TEST_STOP") ||
                                    !strcmp(tokens[1],"TEST_RESET") ||
                                    !strcmp(tokens[1],"TEST_STATUS")))) {
                         if (!pid_parse_u32(tokens[2],&id) || !id ||
-                            (n==4u && !pid_parse_u32(tokens[3],&action)) ||
-                            action > 255u) {
+                            ((n==4u && !pid_parse_u32(tokens[3],&action)) || action > 255u) ||
+                            ((n>=5u && n<=6u && !strcmp(tokens[1],"TESTCFG") && (!pid_parse_u32(tokens[3],&speed_cmps) ||
+                                        !pid_parse_u32(tokens[4],&direction) ||
+                                        (n==6u && !pid_parse_u32(tokens[5],&duration_ms)) ||
+                                        speed_cmps < 1u || speed_cmps > 200u || direction > 9u ||
+                                        duration_ms < 100u || duration_ms > 600000u)) ||
+                            (n==7u && !strcmp(tokens[1],"ROUTECFG") &&
+                             (!pid_parse_u32(tokens[3],&speed_cmps) ||
+                              !pid_parse_u32(tokens[4],&direction) ||
+                              !pid_parse_u32(tokens[5],&distance_cm) ||
+                              !pid_parse_u32(tokens[6],&duration_ms) ||
+                              speed_cmps < 1u || speed_cmps > 200u ||
+                              (direction > 3u && direction < 6u) || direction > 9u ||
+                              distance_cm < 1u || distance_cm > 1000u ||
+                              duration_ms < 100u || duration_ms > 600000u)))) {
                             ULog_ReplyPidTest(id,"MALFORMED",0u,0u,0u);
                         }
 #if APP_PID_TEST_ENABLE
@@ -596,7 +688,13 @@ static void pid_commands(void)
                         } else {
                             s_pid_test_request.id=id;
                             s_pid_test_request.action=(uint8_t)action;
-                            s_pid_test_request.command = n==4u ? ULOG_PID_TEST_RUN :
+                            s_pid_test_request.slow_speed_cmps=(uint16_t)speed_cmps;
+                            s_pid_test_request.slow_direction=(uint8_t)direction;
+                            s_pid_test_request.slow_duration_ms=duration_ms;
+                            s_pid_test_request.route_distance_cm=(uint16_t)distance_cm;
+                            s_pid_test_request.command = (n==7u && !strcmp(tokens[1],"ROUTECFG")) ? ULOG_PID_TEST_ROUTE_CONFIG :
+                                n>=5u ? ULOG_PID_TEST_CONFIG :
+                                n==4u ? ULOG_PID_TEST_RUN :
                                 (!strcmp(tokens[1],"TEST_STOP") ? ULOG_PID_TEST_STOP :
                                  (!strcmp(tokens[1],"TEST_RESET") ? ULOG_PID_TEST_RESET : ULOG_PID_TEST_STATUS));
                             s_pid_test_pending=1u;
@@ -609,6 +707,73 @@ static void pid_commands(void)
                     } else {
                         ULog_ReplyPidTest(id,"MALFORMED",0u,0u,0u);
                     }
+                }
+                else if (!strncmp(s_rx_line,"@PID PICK",9u)) {
+                    char *tokens[7], *p; unsigned n=0u;
+                    uint32_t id=0u,slot=0u,reverse=0u,clockwise=0u;
+                    for (p=strtok(s_rx_line," ");p && n<7u;p=strtok(0," ")) tokens[n++]=p;
+                    if (n!=6u || p || strcmp(tokens[1],"PICKCFG") ||
+                        !pid_parse_u32(tokens[2],&id) || !id ||
+                        !pid_parse_u32(tokens[3],&slot) || slot<1u || slot>3u ||
+                        !pid_parse_u32(tokens[4],&reverse) || reverse>1u ||
+                        !pid_parse_u32(tokens[5],&clockwise) || clockwise>1u)
+                        ULog_ReplyPidTest(id,"MALFORMED",0u,0u,10u);
+#if APP_PID_TEST_ENABLE
+                    else if (s_pid_test_pending) ULog_ReplyPidTest(id,"BUSY",0u,0u,10u);
+                    else {
+                        memset(&s_pid_test_request,0,sizeof(s_pid_test_request));
+                        s_pid_test_request.id=id;
+                        s_pid_test_request.command=ULOG_PID_TEST_PICK_CONFIG;
+                        s_pid_test_request.pick_slot=(uint8_t)slot;
+                        s_pid_test_request.pick_reverse=(uint8_t)reverse;
+                        s_pid_test_request.pick_clockwise=(uint8_t)clockwise;
+                        s_pid_test_pending=1u;
+                    }
+#else
+                    else ULog_ReplyPidTest(id,"UNSUPPORTED",0u,0u,10u);
+#endif
+                }
+                else if (!strncmp(s_rx_line,"@PID RING",9u) || !strncmp(s_rx_line,"@PID MAT",8u)) {
+                    char *tokens[10], *p; unsigned n=0u, i;
+                    uint32_t id=0u, a[6]={0u}; float matrix[4]={0}; uint8_t valid=1u, cal, material;
+                    for (p=strtok(s_rx_line," ");p && n<10u;p=strtok(0," ")) tokens[n++]=p;
+                    material=(uint8_t)(n>1u && !strncmp(tokens[1],"MAT",3u));
+                    cal=(uint8_t)(n>1u && !strcmp(tokens[1],material ? "MATCAL" : "RINGCAL"));
+                    if (n<3u || !pid_parse_u32(tokens[2],&id) || !id || p ||
+                        (cal ? n!=7u : (n!=9u || strcmp(tokens[1],material ? "MATCFG" : "RINGCFG")))) valid=0u;
+                    if (valid && cal) {
+                        for (i=0u;i<4u;++i) {
+                            char *end; errno=0; matrix[i]=strtof(tokens[i+3u],&end);
+                            if (errno || *end || end==tokens[i+3u] || !isfinite(matrix[i]) ||
+                                fabsf(matrix[i])>100000.0f) valid=0u;
+                        }
+                    } else if (valid) {
+                        for (i=0u;i<6u;++i) if (!pid_parse_u32(tokens[i+3u],&a[i])) valid=0u;
+                        if (a[0]<1u || a[0]>(material ? 6u : 3u) || a[1]>2u || a[2]<1u || a[2]>12u ||
+                            a[3]<1u || a[3]>50u || a[4]<1u || a[4]>30u ||
+                            a[5]<1000u || a[5]>35000u) valid=0u;
+                    }
+                    if (!valid) ULog_ReplyPidTest(id,"MALFORMED",0u,0u,9u);
+#if APP_PID_TEST_ENABLE
+                    else if (s_pid_test_pending) ULog_ReplyPidTest(id,"BUSY",0u,0u,9u);
+                    else {
+                        memset(&s_pid_test_request,0,sizeof(s_pid_test_request));
+                        s_pid_test_request.id=id;
+                        s_pid_test_request.command=material ?
+                            (cal ? ULOG_PID_TEST_MATERIAL_CAL : ULOG_PID_TEST_MATERIAL_CONFIG) :
+                            (cal ? ULOG_PID_TEST_RING_CAL : ULOG_PID_TEST_RING_CONFIG);
+                        s_pid_test_request.ring_target=(uint8_t)a[0];
+                        s_pid_test_request.ring_mode=(uint8_t)a[1];
+                        s_pid_test_request.slow_speed_cmps=(uint16_t)a[2];
+                        s_pid_test_request.ring_step_mm=(uint16_t)a[3];
+                        s_pid_test_request.ring_tolerance_px=(uint16_t)a[4];
+                        s_pid_test_request.slow_duration_ms=a[5];
+                        memcpy(s_pid_test_request.ring_matrix,matrix,sizeof(matrix));
+                        s_pid_test_pending=1u;
+                    }
+#else
+                    else ULog_ReplyPidTest(id,"UNSUPPORTED",0u,0u,9u);
+#endif
                 }
                 else if (!strncmp(s_rx_line,"@PID ",5u)) pid_param_command();
             }
@@ -660,6 +825,7 @@ void ULog_PidBurstPoll(void)
 {
 #if (ULOG_PID_BURST_ENABLE != 0)
     PidPacked p;
+    PidVoltageLatest voltage;
     uint16_t seq;
 #if !defined(ULOG_TEST)
     uint32_t irq_state;
@@ -707,6 +873,20 @@ void ULog_PidBurstPoll(void)
             s_pid_rt_sequence=seq;
             if (!pid_send(&p,1u,seq)) g_ulog_pid_realtime_dropped++;
         }
+        /* ADC is filtered at 10 Hz. Send that fresh value at most 10 Hz,
+         * timestamped with the corresponding PID sample; no interpolation. */
+        ULOG_CRITICAL_ENTER();
+        voltage = s_pid_voltage_latest;
+        ULOG_CRITICAL_EXIT();
+        if (voltage.sequence != 0u && voltage.sequence != s_pid_voltage_sent_sequence &&
+            (uint16_t)(voltage.sequence - s_pid_voltage_sent_sequence) >= 20u) {
+            if (pid_send_voltage(&voltage)) s_pid_voltage_sent_sequence = voltage.sequence;
+        }
+        ULOG_CRITICAL_ENTER();
+        PidIoutLatest iout = s_pid_iout_latest;
+        ULOG_CRITICAL_EXIT();
+        if (iout.sequence != 0u && iout.sequence != s_pid_iout_sent_sequence && pid_send_iout(&iout))
+            s_pid_iout_sent_sequence = iout.sequence;
     }
 #if (ULOG_PID_PARKED_UPLOAD_ENABLE != 0)
     if (!s_pid_active && s_pid_pending && upload_ready && s_pid_was_parked &&
@@ -975,6 +1155,13 @@ void ULog_Poll(const MecanumChassis_t *chassis)
     ch[11] = chassis->vy_actual;        /* measured body vy, m/s */
     ch[12] = chassis->vx_target;        /* target body vx, m/s */
     ch[13] = chassis->vy_target;        /* target body vy, m/s */
+    if (!chassis->body_frame) {
+        /* Position-loop targets are world velocities; the existing viewer
+         * compares these columns with measured body velocities. */
+        float c = cosf(chassis->theta_pos), s = sinf(chassis->theta_pos);
+        ch[12] = chassis->vx_target * c + chassis->vy_target * s;
+        ch[13] = -chassis->vx_target * s + chassis->vy_target * c;
+    }
     ch[14] = chassis->omega_target;      /* st_tgt-like */
     ch[15] = chassis->omega_actual;
     ch[16] = yaw_deg;
@@ -1072,6 +1259,11 @@ uint8_t ULog_TakePidTestRequest(ULogPidTestRequest *request) { (void)request; re
 void ULog_ReplyPidTest(uint32_t id, const char *status, uint8_t state,
                        uint8_t reason, uint8_t action)
 { (void)id; (void)status; (void)state; (void)reason; (void)action; }
+void ULog_ReplyPidTestSession(uint32_t id, const char *status, uint8_t state,
+                              uint8_t reason, uint8_t action,
+                              uint16_t session, uint32_t started_ms)
+{ (void)id; (void)status; (void)state; (void)reason; (void)action;
+  (void)session; (void)started_ms; }
 void ULog_RxCpltCallback(void) {}
 void ULog_ErrorCallback(void) {}
 volatile uint32_t g_ulog_pid_burst_overrun;

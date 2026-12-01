@@ -35,7 +35,14 @@ typedef struct
     uint8_t speed_limited;
     float saved_max_speed;
     float saved_max_omega;
+    /* Default SINGLE preserves the race handshake and completion policy. */
+    uint8_t mode;
+    uint8_t material; /* Reuse the controller for static material diagnostics. */
+    uint16_t total_corrections;
+    VisionPosition observed;
 } AppRingAlign;
+
+enum { RING_ALIGN_OBSERVE = 0, RING_ALIGN_SINGLE = 1, RING_ALIGN_TRACK = 2 };
 
 void AppRingAlign_Init(AppRingAlign *align, VisionContext *vision,
                        MecanumChassis_t *chassis,

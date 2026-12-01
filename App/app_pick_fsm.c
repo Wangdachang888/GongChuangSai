@@ -144,6 +144,8 @@ void PickFsm_Init(PickFsm *fsm, const PickConfig *config)
     fsm->turntable_home_started = 0U;
     fsm->reverse_turntable_started = 0U;
     fsm->forward_cycle_index = 0U;
+    fsm->slot_mode = 0U;
+    fsm->slot = 0U;
     fsm->reverse_turntable_angle_deg = 0.0f;
     if (config != 0) fsm->config = *config;
 }
@@ -178,6 +180,12 @@ uint8_t PickFsm_Start(PickFsm *fsm, uint32_t now)
     enter_state(fsm, PICK_FORWARD_TURNTABLE_FIRST, now);
     return 1U;
 #endif
+    if (fsm->slot_mode) {
+        PickMotion_SetGripper(&fsm->config, PICK_GRIPPER_OPEN);
+        PickMotion_SetHolder(&fsm->config, PICK_HOLDER_HOME);
+        enter_state(fsm, PICK_FORWARD_HOME, now);
+        return 1U;
+    }
     /* Keep the next material index across key-triggered single cycles. */
     fsm->turntable_home_started = 0U;
     PickMotion_SetGripper(&fsm->config, PICK_GRIPPER_OPEN);
@@ -215,6 +223,22 @@ uint8_t PickFsm_StartReverse(PickFsm *fsm, uint32_t now)
                               fsm->reverse_turntable_angle_deg);
     fsm->reverse_turntable_started = 1U;
 #endif
+    return 1U;
+}
+
+uint8_t PickFsm_StartSlot(PickFsm *fsm, uint8_t slot, uint8_t reverse,
+                          uint8_t clockwise, uint32_t now)
+{
+    float angle;
+    if (!fsm || !PickFsm_IsReady(fsm) || slot < 1U || slot > 3U ||
+        reverse > 1U || clockwise > 1U) return 0U;
+    angle = slot == 2U ? 180.0f :
+        ((slot == 1U) == (clockwise != 0U) ? 270.0f : 90.0f);
+    fsm->slot_mode = 1U;
+    fsm->slot = slot;
+    fsm->reverse_turntable_angle_deg = angle;
+    if (!(reverse ? PickFsm_StartReverse(fsm, now) : PickFsm_Start(fsm, now))) return 0U;
+    if (!reverse) PickMotion_SetReverseTray(&fsm->config, angle);
     return 1U;
 }
 
@@ -270,6 +294,10 @@ void PickFsm_Poll(PickFsm *fsm, uint32_t now)
                                       now, 0U);
             }
         } else if (!AppStepper_IsBusy(PICK_LIFT_AXIS)) {
+            if (fsm->slot_mode) {
+                enter_state(fsm, PICK_FORWARD_TO_GRAB, now);
+                break;
+            }
             /* Select the tray angle for this key-triggered cycle. */
 #if (RACE_PICK_TURNTABLE_ENABLE != 0U)
             enter_state(fsm, PICK_FORWARD_TURNTABLE_FIRST, now);
@@ -353,6 +381,10 @@ void PickFsm_Poll(PickFsm *fsm, uint32_t now)
 
     case PICK_FORWARD_OPEN:
         if (!Servo_IsBusy(SERVO_1)) {
+            if (fsm->slot_mode) {
+                enter_state(fsm, PICK_SLOT_RELEASE_WAIT, now);
+                break;
+            }
             PickMotion_SetHolder(&fsm->config, PICK_HOLDER_HOME);
             fsm->rotate_started_ms = now;
             fsm->rotate_started = 1U;
@@ -360,6 +392,16 @@ void PickFsm_Poll(PickFsm *fsm, uint32_t now)
             fsm->rotate_started_ms = now;
         } else if (timed_out(fsm, now, fsm->config.servo_timeout_ms)) {
             fail(fsm, PICK_ERROR_SERVO_TIMEOUT);
+        }
+        break;
+
+    case PICK_SLOT_RELEASE_WAIT:
+        /* User-authorized placement condition: >400 ms after opening. */
+        if (timed_out(fsm, now, RACE_PICK_SLOT_RELEASE_MS)) {
+            PickMotion_SetReverseTray(&fsm->config, RACE_PICK_SLOT_HOME_DEG);
+            PickMotion_SetHolder(&fsm->config, PICK_HOLDER_HOME);
+            enter_state(fsm, PICK_FORWARD_RESET_ROTATE, now);
+            fsm->rotate_started_ms = now;
         }
         break;
 
@@ -376,6 +418,10 @@ void PickFsm_Poll(PickFsm *fsm, uint32_t now)
             !AppStepper_IsBusy(PICK_LIFT_AXIS) &&
             !Servo_IsBusy(PICK_ROTATE_SERVO) &&
             !Servo_IsBusy(PICK_TURNTABLE_SERVO)) {
+            if (fsm->slot_mode) {
+                enter_state(fsm, PICK_DONE, now);
+                break;
+            }
             if ((uint8_t)(fsm->forward_cycle_index + 1U) >=
                 fsm->config.forward_cycle_count) {
 #if (RACE_PICK_TURNTABLE_ENABLE != 0U)
@@ -478,6 +524,8 @@ void PickFsm_Poll(PickFsm *fsm, uint32_t now)
             if (!AppStepper_IsBusy(PICK_LIFT_AXIS) &&
                 fsm->rotate_started != 0U &&
                 !Servo_IsBusy(PICK_ROTATE_SERVO)) {
+                if (fsm->slot_mode)
+                    PickMotion_SetReverseTray(&fsm->config, RACE_PICK_SLOT_HOME_DEG);
                 enter_state(fsm, PICK_REVERSE_HOME_ROTATE, now);
             } else if (timed_out(fsm, now, fsm->config.lift_timeout_ms)) {
                 fail(fsm, PICK_ERROR_STEPPER_TIMEOUT);
@@ -514,7 +562,10 @@ void PickFsm_Poll(PickFsm *fsm, uint32_t now)
             (void)start_lift_once(fsm, PICK_LIFT_REVERSE_RESET,
                                   now, 1U);
         } else if (!AppStepper_IsBusy(PICK_LIFT_AXIS)) {
-            enter_state(fsm, PICK_DONE, now);
+            if (!fsm->slot_mode || !Servo_IsBusy(PICK_TURNTABLE_SERVO))
+                enter_state(fsm, PICK_DONE, now);
+            else if (timed_out(fsm, now, fsm->config.lift_timeout_ms))
+                fail(fsm, PICK_ERROR_SERVO_TIMEOUT);
         } else if (timed_out(fsm, now, fsm->config.lift_timeout_ms)) {
             fail(fsm, PICK_ERROR_STEPPER_TIMEOUT);
         }

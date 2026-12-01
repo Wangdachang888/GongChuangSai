@@ -2,6 +2,7 @@
 #include "board.h"
 #include "app_pid_test.h"
 #include "app_runtime.h"
+#include "app_stepper_openloop.h"
 #include "bsp_ulog.h"
 #include <assert.h>
 #include <stdio.h>
@@ -16,11 +17,32 @@ static uint32_t now, irq, stops, commands, frames;
 static uint8_t key, imu_ok = 1u, bias_ready = 1u, capture_armed;
 static unsigned live_count, cache_count, end_count, used_count;
 static uint8_t cache_end;
+static unsigned reset_not_stationary, reset_ready;
+static unsigned route_rows, route_configured;
+static unsigned ring_configured, ring_camera_timeouts, material_rows, visual_starts;
 void PidFixture_Init(void);
 void PidFixture_Poll(void);
 void PidFixture_Snapshot(void);
 void PidFixture_Observe(void);
+void PidFixture_MotorTick(Motor_t *m);
+void PidFixture_PositionTick(void);
+/* Model the residual feedback controller output while preserving measured
+ * speed. The runtime must select zero-PWM measurement after completion. */
+void Motor_Update(Motor_t *m, float dt)
+{ (void)dt; m->output=m->open_loop_enabled?m->open_loop_output:0.001f; }
 
+UART_HandleTypeDef huart3 = {.Instance=USART3};
+int HAL_UART_Abort(UART_HandleTypeDef *u) { (void)u;return HAL_OK; }
+int HAL_UART_Receive_IT(UART_HandleTypeDef *u, uint8_t *b, uint16_t n)
+{ (void)u;(void)b;(void)n;return HAL_OK; }
+int HAL_UART_Transmit_IT(UART_HandleTypeDef *u, uint8_t *b, uint16_t n)
+{ (void)u;(void)b;(void)n;return HAL_OK; }
+void Mecanum_SetSpeedLimit(MecanumChassis_t *c, float linear, float angular)
+{ c->max_speed=linear;c->max_omega=angular; }
+void Mecanum_GetPosition(MecanumChassis_t *c, float *x, float *y, float *t)
+{ *x=c->x_pos;*y=c->y_pos;*t=c->theta_pos; }
+void Mecanum_GetVelocity(MecanumChassis_t *c, float *x, float *y, float *w)
+{ *x=c->vx_actual;*y=c->vy_actual;*w=c->omega_actual; }
 uint32_t HAL_GetTick(void) { return now; }
 uint32_t __get_PRIMASK(void) { return irq; }
 void __disable_irq(void) { irq = 1u; }
@@ -46,6 +68,40 @@ HAL_StatusTypeDef HAL_UART_Transmit(UART_HandleTypeDef *u, uint8_t *d, uint16_t 
         }
     } else {
         assert(n < sizeof(line)); memcpy(line, d, n); line[n] = 0;
+        if (line[0] != '#' && AppPidTest_Status()->action == PID_TEST_ACTION_ROUTE &&
+            AppPidTest_Status()->state == PID_TEST_RUNNING) {
+            unsigned commas=0u; char *field=line;
+            float channels[43];
+            for (unsigned i=0u;i<n;++i) if (line[i]==',') commas++;
+            assert(commas==42u); route_rows++;
+            for (unsigned i=0u;i<43u;++i) {
+                char *end; channels[i]=strtof(field,&end); assert(end!=field);
+                if(i<42u) assert(*end==',');
+                field=end+1;
+            }
+            assert(fabsf(channels[12]-(chassis.vx_target*cosf(chassis.theta_pos)+
+                   chassis.vy_target*sinf(chassis.theta_pos)))<.00011f);
+            assert(fabsf(channels[13]-(-chassis.vx_target*sinf(chassis.theta_pos)+
+                   chassis.vy_target*cosf(chassis.theta_pos)))<.00011f);
+        }
+        if (!strncmp(line,"#BTLOG,MATERIAL_STATIC,",23)) {
+            unsigned commas=0u;
+            for (unsigned i=0u;i<n;++i) if (line[i]==',') commas++;
+            assert(commas==19u); material_rows++;
+        }
+        if (strstr(line,",STARTED,1,0,9,")) {
+            unsigned long id,stamp; unsigned state,reason,action,session;
+            assert(sscanf(line,"#BTLOG,PID_TEST,%lu,STARTED,%u,%u,%u,%u,%lu",
+                &id,&state,&reason,&action,&session,&stamp)==6);
+            assert(session==Vision_RingSession(Vision_GetDefault()));
+            assert(stamp==AppPidTest_Status()->started_ms);
+            visual_starts++;
+        }
+        if (strstr(line, ",ROUTE_CONFIGURED,")) route_configured++;
+        if (!strncmp(line,"#BTLOG,PID_TEST,",16) && strstr(line, ",RING_CONFIGURED,")) ring_configured++;
+        if (!strncmp(line,"#BTLOG,PID_TEST,",16) && strstr(line, ",RING_CAMERA_TIMEOUT,")) ring_camera_timeouts++;
+        if (strstr(line, "PID_TEST,39,NOT_READY_NOT_STATIONARY,")) reset_not_stationary++;
+        if (strstr(line, "PID_TEST,41,READY,")) reset_ready++;
         if (strstr(line, "PID_ARMED")) capture_armed = 1;
         if (strstr(line, "PID_USED")) used_count++;
         if (strstr(line, "PID_END")) cache_end = 1;
@@ -60,10 +116,50 @@ HAL_StatusTypeDef HAL_UART_Transmit(UART_HandleTypeDef *u, uint8_t *d, uint16_t 
 }
 void Mecanum_SetBodySpeed(MecanumChassis_t *c, float vx, float vy, float w)
 { assert(irq); c->vx_target=vx; c->vy_target=vy; c->omega_target=w; c->mode=0; c->body_frame=1; commands++; }
+void Mecanum_SetPositionMode(MecanumChassis_t *c, float x, float y, float theta)
+{ c->x_target=x; c->y_target=y; c->theta_target=theta; c->mode=1; c->target_reached=0; }
+uint8_t Mecanum_IsTargetReached(MecanumChassis_t *c)
+{ return c->target_reached; }
 void Mecanum_Stop(MecanumChassis_t *c)
 { c->vx_target=c->vy_target=c->omega_target=0; c->mode=0; }
 void Motor_Stop(Motor_t *m)
-{ m->target_cmd=m->target_speed=m->output=0; stops++; }
+{ m->target_cmd=m->target_speed=m->output=0; m->open_loop_output=0; m->open_loop_enabled=0; stops++; }
+void Motor_SetOpenLoopOutput(Motor_t *m, float output)
+{ m->open_loop_output=output; m->open_loop_enabled=1; m->output=output; }
+void Motor_ClearOpenLoop(Motor_t *m)
+{ m->open_loop_output=0; m->open_loop_enabled=0; }
+
+/* Timed mechanism fixture: tray deliberately slower than all gripper moves. */
+static uint32_t pick_servo_until[3], pick_lift_until, pick_lift_started;
+static uint32_t pick_lift_total, pick_lift_commands, pick_open_done, pick_home_at;
+static float pick_angle[3];
+static uint8_t pick_freeze;
+void Servo_Init(void) { memset(pick_servo_until,0,sizeof(pick_servo_until)); }
+void Servo_Disable(uint8_t id) { pick_servo_until[id]=0u; }
+void Servo_DisableAll(void) { memset(pick_servo_until,0,sizeof(pick_servo_until)); }
+void Servo_SetAngle(uint8_t id,float angle) {
+    pick_angle[id]=angle;pick_servo_until[id]=now+(id==2u?3000u:80u);
+    if(id==0u && angle==0.0f) pick_open_done=pick_servo_until[id];
+    if(id==2u && angle==180.0f) pick_home_at=now;
+}
+void Servo_SetAngleRelativeLong(uint8_t id,float angle) { Servo_SetAngle(id,pick_angle[id]+angle); }
+void Servo_SetProfile(uint8_t id,float speed,float accel) {(void)id;(void)speed;(void)accel;}
+void Servo_Poll(void) {}
+uint8_t Servo_IsBusy(uint8_t id) {return pick_servo_until[id] && (pick_freeze || now<pick_servo_until[id]);}
+void AppStepper_Init(void) {pick_lift_until=0u;}
+void AppStepper_Stop(StepperAxis_t axis) {(void)axis;pick_lift_until=0u;}
+void AppStepper_Poll(void) {}
+void AppStepper_SetBrakeMode(StepperAxis_t axis,uint8_t mode) {(void)axis;(void)mode;}
+HAL_StatusTypeDef AppStepper_MoveStepsProfile(StepperAxis_t axis,int32_t steps,uint32_t freq,float accel) {
+    (void)axis;(void)freq;(void)accel;
+    pick_lift_total=(uint32_t)abs(steps);pick_lift_started=now;
+    pick_lift_until=now+pick_lift_total/5u+1u;pick_lift_commands++;return HAL_OK;
+}
+uint8_t AppStepper_IsBusy(StepperAxis_t axis) {(void)axis;return pick_lift_until && now<pick_lift_until;}
+uint32_t AppStepper_GetRemainingSteps(StepperAxis_t axis) {
+    uint32_t spent=(now-pick_lift_started)*5u;(void)axis;
+    return spent<pick_lift_total?pick_lift_total-spent:0u;
+}
 
 static void reset_module(void)
 {
@@ -102,11 +198,270 @@ static void poll_step(uint32_t ms)
         ULog_PidBurstPoll(); ULog_Poll(&chassis);
     }
 }
+static char ring_last_tx[192];
+static void ring_tx(const uint8_t *data,size_t n,void *user)
+{ (void)user;assert(n<sizeof(ring_last_tx));memcpy(ring_last_tx,data,n);ring_last_tx[n]=0; }
+static unsigned ring_sequence;
+static void ring_receive(const char *body)
+{
+    char header[160],wire[192];unsigned sum=0u;int n,i;
+    snprintf(header,sizeof(header),"%u,%u,%s",++ring_sequence,(unsigned)strlen(body),body);
+    for(i=0;header[i];++i)sum^=(unsigned char)header[i];
+    n=snprintf(wire,sizeof(wire),"@%s*%02X\n",header,sum);
+    for(i=0;i<n;++i)Vision_RxByte(Vision_GetDefault(),(uint8_t)wire[i],now);
+    Vision_Poll(Vision_GetDefault(),now);
+}
+static void material_runtime_test(void)
+{
+    const float matrix[4]={0,-1000,800,0};
+    const AppRingAlign *r;
+    now=0u;frames=1u;reset_module();
+    chassis.position_tol=.01f;chassis.max_omega=1.0f;
+    chassis.pid_x.kp=chassis.pid_y.kp=1.0f;
+    Vision_GetDefault()->tx=ring_tx;Vision_GetDefault()->ready=1u;
+    PidFixture_Init();ULog_SetPidHandler(AppRuntime_PidAccess);ULog_Init();poll_step(19000u);
+    assert(AppPidTest_CalibrateRing(matrix));
+    ULog_TestRx("@PID MATCFG 600 6 1 5 10 8 5000\n");poll_step(10u);
+    r=AppPidTest_Ring();assert(r->material && !r->calibration_valid);
+    ring_receive("ACK,IDLE");poll_step(1u);
+    ULog_TestRx("@PID TEST 601 9\n");poll_step(10u);
+    assert(AppPidTest_Status()->state==PID_TEST_IDLE && chassis.mode==0u);
+    /* Calibration for this subject is required, even when ring J existed. */
+    ULog_TestRx("@PID MATCAL 602 0 -1000 800 0\n");poll_step(10u);
+    assert(r->material && r->calibration_valid);
+    ULog_TestRx("@PID TEST 603 9\n");poll_step(10u);
+    assert(AppPidTest_Status()->state==PID_TEST_RUNNING && !ULog_PidBurstActive());
+    assert(visual_starts==1u);
+    assert(strstr(ring_last_tx,"ALIGN_MATERIAL,6,1"));
+    ring_receive("ACK,ALIGN_MATERIAL,6,1");
+    ring_receive("POS,MATERIAL_STATIC,6,20,-10,180,110,1,0");poll_step(1u);
+    assert(chassis.mode==1u && r->observed.valid && r->correction_count==1u);
+    poll_step(100u);assert(material_rows>0u);
+    ULog_TestRx("@PID MATCFG 604 1 0 5 10 8 5000\n");poll_step(10u);
+    assert(AppPidTest_Status()->state==PID_TEST_RUNNING && r->material && r->mode==1u);
+    ULog_TestRx("@PID TEST_STOP 605\n");poll_step(10u);
+    assert(AppPidTest_Status()->state==PID_TEST_CANCELLED && chassis.mode==0u);
+    ring_receive("ACK,IDLE");poll_step(600u);
+    ULog_TestRx("@PID TEST_RESET 606\n");poll_step(10u);
+    assert(AppPidTest_Status()->state==PID_TEST_IDLE);
+    ULog_TestRx("@PID MATCFG 607 7 0 5 10 8 5000\n");poll_step(10u);
+    assert(r->mode==1u); /* malformed colour does not change config */
+    ULog_TestRx("@PID RINGCFG 608 2 0 5 10 8 5000\n");poll_step(10u);
+    assert(!r->material && !r->calibration_valid);
+    ring_receive("ACK,IDLE");poll_step(1u);
+    ULog_TestRx("@PID MATCAL 609 0 -1000 800 0\n");poll_step(10u);
+    /* Switching subject by CAL must invalidate the prior camera permission. */
+    ULog_TestRx("@PID TEST 610 9\n");poll_step(10u);
+    assert(AppPidTest_Status()->state==PID_TEST_IDLE);
+    ULog_TestRx("@PID MATCFG 611 1 0 5 10 8 1000\n");poll_step(10u);
+    ring_receive("ACK,IDLE");poll_step(1u);
+    ULog_TestRx("@PID TEST 612 9\n");poll_step(10u);
+    assert(AppPidTest_Status()->state==PID_TEST_RUNNING);
+    ring_receive("ACK,ALIGN_MATERIAL,1,2");
+    ring_receive("POS,MATERIAL_STATIC,1,2,0,162,120,2,0");poll_step(1u);
+    assert(r->observed.valid && chassis.mode==0u);
+    motor_left_front.actual_speed=1.0f;PidFixture_MotorTick(&motor_left_front);
+    assert(motor_left_front.output==0.0f && motor_left_front.actual_speed==1.0f);
+    motor_left_front.actual_speed=0.0f;
+    poll_step(700u);
+    ring_receive("POS,MATERIAL_STATIC,1,2,0,162,120,2,1");poll_step(1u);
+    poll_step(300u);assert(AppPidTest_Status()->state==PID_TEST_DONE);
+    /* A deadline during loss, stale feedback or an unfinished physical move
+     * must never look like a normally completed tracking run. */
+    for(unsigned ending=0u;ending<3u;++ending) {
+        char body[96]; unsigned session;
+        ring_receive("ACK,IDLE");poll_step(600u);
+        ULog_TestRx("@PID TEST_RESET 620\n");poll_step(10u);
+        ULog_TestRx("@PID MATCFG 621 1 2 5 10 8 1000\n");poll_step(10u);
+        ring_receive("ACK,IDLE");poll_step(1u);
+        ULog_TestRx("@PID TEST 622 9\n");poll_step(10u);
+        session=Vision_RingSession(Vision_GetDefault());
+        snprintf(body,sizeof(body),"ACK,ALIGN_MATERIAL,1,%u",session);ring_receive(body);
+        snprintf(body,sizeof(body),"POS,MATERIAL_STATIC,1,%u,0,%u,120,%u,0",
+            ending==2u?20u:2u,ending==2u?180u:162u,session);
+        ring_receive(body);poll_step(1u);
+        if(ending==1u) {
+            snprintf(body,sizeof(body),"LOST,MATERIAL_STATIC,1,%u,1",session);ring_receive(body);
+        }
+        poll_step(1000u);
+        assert(AppPidTest_Status()->state==(ending==2u?PID_TEST_TIMEOUT:PID_TEST_FAULT));
+        if(ending!=2u) assert(!strcmp(r->vision->last_error,"RING_FINAL_OBSERVATION_LOST"));
+        assert(chassis.mode==0u && motor_left_front.output==0.0f);
+    }
+    puts("PASS: material MATCFG/MATCAL/RUN9, calibration isolation, running reject, parked observe, cancel and continuous rerun without Burst");
+}
+
+static void ring_runtime_test(void)
+{
+    const AppRingAlign *r;
+    now=0u;frames=1u;reset_module();
+    chassis.position_tol=.01f;chassis.max_omega=1.0f;
+    chassis.pid_x.kp=chassis.pid_y.kp=1.0f;
+    Vision_GetDefault()->tx=ring_tx;Vision_GetDefault()->ready=1u;
+    PidFixture_Init();ULog_SetPidHandler(AppRuntime_PidAccess);ULog_Init();poll_step(19000u);
+    ULog_TestRx("@PID RINGCFG 500 2 1 5 10 8 5000\n");poll_step(10u);
+    assert(strstr(ring_last_tx,"CANCEL") && Vision_GetDefault()->phase==VISION_WAIT_IDLE && ring_configured==0u);
+    ring_receive("ACK,IDLE");poll_step(1u);assert(ring_configured==1u);
+    ULog_TestRx("@PID TEST 501 9\n");poll_step(10u);
+    assert(AppPidTest_Status()->state==PID_TEST_IDLE); /* no calibration */
+    ULog_TestRx("@PID RINGCAL 502 nan 0 0 1000\n");poll_step(10u);
+    assert(!AppPidTest_Ring()->calibration_valid);
+    ULog_TestRx("@PID RINGCAL 503 1000 1000 1000 1000\n");poll_step(10u);
+    assert(!AppPidTest_Ring()->calibration_valid);
+    ULog_TestRx("@PID RINGCAL 504 0 -1000 800 0 EXTRA\n");poll_step(10u);
+    assert(!AppPidTest_Ring()->calibration_valid);
+    ULog_TestRx("@PID RINGCAL 505 0 -1000 800 0\n");poll_step(10u);
+    r=AppPidTest_Ring();assert(r->calibration_valid);
+    ULog_TestRx("@PID TEST 506 9\n");poll_step(10u);
+    assert(AppPidTest_Status()->state==PID_TEST_RUNNING && !ULog_PidBurstActive());
+    assert(chassis.position_tol==.0005f && strstr(ring_last_tx,"ALIGN,2,1"));
+    ring_receive("ACK,ALIGN,2,1");
+    ring_receive("POS,RING,2,20,-10,180,110,1,0");poll_step(1u);
+    assert(chassis.mode==1u && r->correction_count==1u);
+    assert(fabsf(chassis.max_speed-.05f)<1e-6f);
+    /* Failure to complete a correction cannot leave an active motion forever. */
+    chassis.target_reached=0u;poll_step(VISION_RING_STEP_TIMEOUT_MS+1000u);
+    assert(AppPidTest_Status()->reason==PID_TEST_REASON_VISION);
+    assert(!strcmp(r->vision->last_error,"RING_MOVE_TIMEOUT"));
+    assert(chassis.position_tol==.01f && chassis.max_speed==.20f);
+    assert(chassis.mode==0u && motor_left_front.output==0.0f);
+    ring_receive("IDLE");poll_step(600u);
+    ULog_TestRx("@PID TEST_RESET 507\n");poll_step(10u);
+    assert(AppPidTest_Status()->state==PID_TEST_IDLE);
+    ULog_TestRx("@PID RINGCFG 508 3 0 5 10 8 1000\n");poll_step(10u);
+    ring_receive("ACK,IDLE");poll_step(1u);
+    ULog_TestRx("@PID TEST 509 9\n");poll_step(10u);
+    assert(AppPidTest_Status()->state==PID_TEST_RUNNING);
+    ring_receive("ACK,ALIGN,3,2");ring_receive("POS,RING,3,60,-30,220,90,2,0");poll_step(1u);
+    assert(r->mode==RING_ALIGN_OBSERVE && chassis.mode==0u);
+    motor_left_front.actual_speed=1.0f;PidFixture_MotorTick(&motor_left_front);
+    assert(motor_left_front.output==0.0f && motor_left_front.actual_speed==1.0f && !motor_left_front.open_loop_enabled);
+    motor_left_front.actual_speed=0.0f;
+    assert(strstr(ring_last_tx,"STEP_DONE,0,0"));
+    assert(r->observed.valid);
+    ring_receive("LOST,RING,3");poll_step(1u);
+    assert(!r->observed.valid && AppPidTest_Status()->state==PID_TEST_RUNNING);
+    poll_step(1000u);assert(AppPidTest_Status()->state==PID_TEST_FAULT);
+    assert(!strcmp(r->vision->last_error,"RING_FINAL_OBSERVATION_LOST"));
+    assert(chassis.position_tol==.01f);
+    ring_receive("ACK,IDLE");assert(Vision_GetDefault()->phase==VISION_IDLE);
+    poll_step(600u);ULog_TestRx("@PID TEST_RESET 510\n");poll_step(10u);
+    assert(AppPidTest_Status()->state==PID_TEST_IDLE);
+    ULog_TestRx("@PID RINGCFG 511 1 2 5 10 8 5000\n");poll_step(10u);
+    ring_receive("ACK,IDLE");poll_step(1u);
+    ULog_TestRx("@PID TEST 512 9\n");poll_step(10u);
+    assert(AppPidTest_Status()->state==PID_TEST_RUNNING);
+    ULog_TestRx("@PID TEST_STOP 513\n");poll_step(10u);
+    assert(AppPidTest_Status()->state==PID_TEST_CANCELLED && chassis.mode==0u);
+    assert(chassis.position_tol==.01f);
+    ring_receive("IDLE");poll_step(600u);
+    ULog_TestRx("@PID TEST_RESET 514\n");poll_step(10u);
+    assert(AppPidTest_Status()->state==PID_TEST_IDLE);
+    /* RX armed alone is not camera readiness; no reply must not permit RUN. */
+    ULog_TestRx("@PID RINGCFG 515 1 0 5 10 8 5000\n");poll_step(10u);
+    assert(Vision_GetDefault()->phase==VISION_WAIT_IDLE);
+    poll_step(1001u);assert(strstr(ring_last_tx,"CANCEL"));
+    poll_step(1001u);assert(ring_camera_timeouts==1u);
+    ULog_TestRx("@PID TEST 516 9\n");poll_step(10u);
+    assert(AppPidTest_Status()->state==PID_TEST_IDLE && chassis.mode==0u);
+    /* Recover without MCU reset; cancellation confirmation then a new config. */
+    ring_receive("ACK,IDLE");
+    ULog_TestRx("@PID RINGCFG 517 1 0 5 10 8 5000\n");poll_step(10u);
+    ring_receive("ACK,IDLE");poll_step(1u);
+    ULog_TestRx("@PID TEST 518 9\n");poll_step(10u);
+    assert(AppPidTest_Status()->state==PID_TEST_RUNNING);
+    ULog_TestRx("@PID TEST_STOP 519\n");poll_step(10u);
+    assert(AppPidTest_Status()->state==PID_TEST_CANCELLED);
+    ring_receive("ACK,IDLE");poll_step(600u);
+    ULog_TestRx("@PID TEST_RESET 520\n");poll_step(10u);
+    ULog_TestRx("@PID RINGCFG 521 1 0 5 10 8 5000\n");poll_step(10u);
+    ring_receive("ERR,BAD_COMMAND");poll_step(1u);
+    ULog_TestRx("@PID TEST 522 9\n");poll_step(10u);
+    assert(AppPidTest_Status()->state==PID_TEST_IDLE);
+    assert(!strcmp(Vision_GetDefault()->last_error,"BAD_COMMAND"));
+    ULog_TestRx("@PID RINGCFG 523 1 0 5 10 8 5000\n");poll_step(10u);
+    ULog_TestRx("@PID TEST_STOP 524\n");poll_step(10u);
+    ring_receive("ACK,IDLE");poll_step(1u);
+    ULog_TestRx("@PID TEST 525 9\n");poll_step(10u);
+    assert(AppPidTest_Status()->state==PID_TEST_IDLE && chassis.mode==0u);
+    /* A short observe/track deadline must not report DONE with zero samples,
+     * whether ALIGN was acknowledged or the camera never accepted the job. */
+    for(unsigned acknowledged=0u;acknowledged<2u;++acknowledged) {
+        char ack[64];
+        ring_receive("ACK,IDLE");
+        ULog_TestRx("@PID RINGCFG 526 1 0 5 10 8 1000\n");poll_step(10u);
+        ring_receive("ACK,IDLE");poll_step(1u);
+        ULog_TestRx("@PID TEST 527 9\n");poll_step(10u);
+        assert(AppPidTest_Status()->state==PID_TEST_RUNNING);
+        if(acknowledged) {
+            snprintf(ack,sizeof(ack),"ACK,ALIGN,1,%u",(unsigned)Vision_RingSession(Vision_GetDefault()));
+            ring_receive(ack);
+        }
+        poll_step(1000u);
+        assert(AppPidTest_Status()->state==PID_TEST_FAULT && chassis.mode==0u);
+        assert(!strcmp(Vision_GetDefault()->last_error,"RING_NO_OBSERVATION"));
+        ring_receive("ACK,IDLE");poll_step(600u);
+        ULog_TestRx("@PID TEST_RESET 528\n");poll_step(10u);
+        assert(AppPidTest_Status()->state==PID_TEST_IDLE);
+    }
+    puts("PASS ring preflight: real idle handshake before RUN, no-camera timeout blocks motion, retry and recovery without reset");
+    puts("PASS PID ring runtime: strict UART config/calibration, no burst gate, V4 micro-move, move timeout/zero outputs/limit restore, observe deadline, ACK IDLE, reset/repeat and manual stop");
+}
+
+static void pick_tests(void) {
+    unsigned slot,reverse,cw;
+    for(reverse=0;reverse<2;reverse++) for(cw=0;cw<2;cw++) for(slot=1;slot<=3;slot++) {
+        uint32_t start, release=0u;
+        reset_module();pick_lift_commands=0u;pick_freeze=0u;pick_home_at=0u;
+        assert(!AppPidTest_ConfigurePick(0u,0u,1u));
+        assert(AppPidTest_ConfigurePick((uint8_t)slot,(uint8_t)reverse,(uint8_t)cw));
+        assert(AppPidTest_Start(now));start=now;
+        assert(pick_angle[2]==(slot==2?180.0f:((slot==1)==(cw!=0)?270.0f:90.0f)));
+        while(now-start<3000u) {now++;AppPidTest_Poll(now,PID_TEST_REASON_NONE);assert(pick_lift_commands==0u);}
+        assert(!AppPidTest_ConfigurePick(1u,0u,1u));
+        while(AppPidTest_Status()->state==PID_TEST_RUNNING && now-start<30000u) {
+            now++;AppPidTest_Poll(now,PID_TEST_REASON_NONE);
+            if(AppPidTest_Pick()->state==PICK_SLOT_RELEASE_WAIT) {
+                if(!release)release=now;
+                assert(pick_angle[2]==(slot==2?180.0f:((slot==1)==(cw!=0)?270.0f:90.0f)));
+            }
+            if(!reverse && release && now-release<500u)assert(AppPidTest_Pick()->state==PICK_SLOT_RELEASE_WAIT);
+            assert(chassis.vx_target==0.0f && chassis.vy_target==0.0f && chassis.omega_target==0.0f);
+        }
+        assert(AppPidTest_Status()->state==PID_TEST_DONE);
+        assert(pick_angle[2]==180.0f && !Servo_IsBusy(2u));
+        if(!reverse)assert(release && pick_home_at-release>=500u && pick_home_at-pick_open_done>=500u);
+        assert(AppPidTest_Rearm());assert(!AppPidTest_Start(now));
+    }
+    reset_module();assert(AppPidTest_ConfigurePick(3u,0u,1u));assert(AppPidTest_Start(now));
+    AppPidTest_Stop(PID_TEST_REASON_MANUAL);assert(AppPidTest_Status()->state==PID_TEST_CANCELLED);
+    assert(!Servo_IsBusy(0u)&&!Servo_IsBusy(1u)&&!Servo_IsBusy(2u));
+    reset_module();assert(AppPidTest_ConfigurePick(1u,0u,1u));assert(AppPidTest_Start(now));
+    pick_freeze=1u;now+=10001u;AppPidTest_Poll(now,PID_TEST_REASON_NONE);
+    assert(AppPidTest_Status()->state==PID_TEST_FAULT);pick_freeze=0u;
+    reset_module();assert(AppPidTest_ConfigurePick(2u,1u,0u));assert(AppPidTest_Start(now));
+    AppPidTest_Poll(++now,PID_TEST_REASON_IMU);assert(AppPidTest_Status()->reason==PID_TEST_REASON_IMU);
+    /* Real parser + runtime dispatch: no Burst needed, no movement on config. */
+    now=0u;frames=1u;reset_module();PidFixture_Init();ULog_SetPidHandler(AppRuntime_PidAccess);ULog_Init();poll_step(19000u);
+    ULog_TestRx("@PID PICKCFG 700 3 1 0 EXTRA\n");poll_step(5u);assert(AppPidTest_Status()->action!=PID_TEST_ACTION_PICK);
+    ULog_TestRx("@PID PICKCFG 701 3 1 0\n");poll_step(5u);assert(AppPidTest_Status()->action==PID_TEST_ACTION_PICK);
+    assert(AppPidTest_Status()->state==PID_TEST_IDLE);
+    ULog_TestRx("@PID TEST 702 10\n");poll_step(10u);
+    assert(AppPidTest_Status()->state==PID_TEST_RUNNING && !ULog_PidBurstActive());
+    PidFixture_MotorTick(&motor_left_front);assert(motor_left_front.output==0.0f);
+    ULog_TestRx("@PID TEST_STOP 703\n");poll_step(5u);assert(AppPidTest_Status()->state==PID_TEST_CANCELLED);
+    assert(!Servo_IsBusy(0u)&&!Servo_IsBusy(1u)&&!Servo_IsBusy(2u));
+    puts("PASS pick: all 12 slot/direction/mode combinations, preselection barrier, release >400ms, absolute home, zero chassis targets, cancel, timeout, fault and explicit reconfiguration");
+}
+
 int main(int argc, char **argv)
 {
     double displacement = 0;
     uint32_t start, expected = APP_PID_TEST_CREEP ? 32000u : 56000u;
     const char *scenario = argc > 1 ? argv[1] : "unit";
+    if(!strcmp(scenario,"pick")){pick_tests();return 0;}
+    if(!strcmp(scenario,"material")){material_runtime_test();return 0;}
+    if(!strcmp(scenario,"ring")){ring_runtime_test();return 0;}
     reset_module();
 #if defined(APP_PID_TEST_INVALID)
     assert(AppPidTest_Status()->reason == PID_TEST_REASON_CONFIG && !AppPidTest_Start(0));
@@ -153,6 +508,34 @@ int main(int argc, char **argv)
     reset_module(); assert(AppPidTest_Start(now));
     AppPidTest_Poll(now+1, PID_TEST_REASON_IMU);
     assert(AppPidTest_Status()->state == PID_TEST_FAULT && stops == 4);
+    /* A route starts in the current body direction even after a velocity
+     * test left body_frame set. Check all eight directions at nonzero yaw. */
+    {
+        const unsigned dirs[8]={0u,1u,2u,3u,6u,7u,8u,9u};
+        const float dx[8]={1,-1,0,0,.7071067812f,.7071067812f,-.7071067812f,-.7071067812f};
+        const float dy[8]={0,0,1,-1,.7071067812f,-.7071067812f,.7071067812f,-.7071067812f};
+        for (unsigned i=0u;i<8u;++i) {
+            reset_module(); chassis.x_pos=2.0f; chassis.y_pos=-1.0f;
+            chassis.theta_pos=1.5707963268f; chassis.body_frame=1u;
+            assert(AppPidTest_ConfigureRoute(3u,(uint8_t)dirs[i],50u,15000u));
+            assert(AppPidTest_Start(now));
+            assert(chassis.mode==1u && chassis.body_frame==0u && irq==0u);
+            assert(fabsf(chassis.x_target-(2.0f-.5f*dy[i]))<1e-6f);
+            assert(fabsf(chassis.y_target-(-1.0f+.5f*dx[i]))<1e-6f);
+            assert(fabsf(chassis.theta_target-1.5707963268f)<1e-6f);
+            chassis.pid_x=(PosPID_t){0}; chassis.pid_y=(PosPID_t){0};
+            chassis.pid_theta=(PosPID_t){0};
+            chassis.pid_x.kp=chassis.pid_y.kp=1.6f;
+            chassis.pid_x.output_max=chassis.pid_y.output_max=1.0f;
+            chassis.position_tol=.02f; chassis.theta_tol=.03f;
+            PidFixture_PositionTick();
+            assert(hypotf(chassis.vx_target,chassis.vy_target)<=.030001f);
+            assert(hypotf(chassis.vx_target,chassis.vy_target)>.02999f);
+            AppPidTest_Stop(PID_TEST_REASON_MANUAL);
+            assert(fabsf(chassis.max_speed-.20f)<1e-6f);
+        }
+        chassis.x_pos=chassis.y_pos=chassis.theta_pos=0.0f;
+    }
     chassis.max_speed=.001f; AppPidTest_Init(&chassis);
     assert(AppPidTest_Status()->reason == PID_TEST_REASON_CONFIG && !AppPidTest_Start(now));
     if (!strcmp(scenario,"unit")) { puts("PASS PID sequence: axes/profile/signs/durations/once/rollover/cancel/timeout/fault/config"); return 0; }
@@ -224,6 +607,16 @@ int main(int argc, char **argv)
         assert(val.editable == (AppPidTest_Status()->state==PID_TEST_DONE));
     }
     if (!strcmp(scenario,"rerun")) {
+        motor_left_front.actual_speed=25.0f;
+        motor_left_front.output=0.001f;
+        PidFixture_MotorTick(&motor_left_front);
+        assert(motor_left_front.output==0.0f && motor_left_front.actual_speed==25.0f);
+        assert(!motor_left_front.open_loop_enabled);
+        ULog_TestRx("@PID TEST_RESET 39\n"); poll_step(10);
+        assert(AppPidTest_Status()->state==PID_TEST_DONE); /* coasting is not parked */
+        assert(reset_not_stationary == 1u);
+        motor_left_front.actual_speed=0.0f;
+        poll_step(600);
         /* A terminal session closes the live stream.  The browser's RESET
          * command must reopen it before the next START, and a stale capture
          * must not make the second START silently disappear. */
@@ -232,15 +625,77 @@ int main(int argc, char **argv)
         poll_step(10);
         assert(AppPidTest_Status()->state == PID_TEST_IDLE);
         assert(ULog_IsRecording());
+        assert(reset_ready == 1u);
+        ULog_TestRx("@PID TESTCFG 40 12 2\n");
+        poll_step(10);
+        assert(AppPidTest_Status()->state == PID_TEST_IDLE &&
+               AppPidTest_Status()->axis == 1u &&
+               fabsf(AppPidTest_Status()->speed_mps - 0.12f) < 1e-6f);
+        ULog_TestRx("@PID TESTCFG 400 4 5\n");
+        poll_step(10);
+        assert(AppPidTest_Status()->axis == 2u &&
+               fabsf(AppPidTest_Status()->speed_mps - 0.04f) < 1e-6f);
+        ULog_TestRx("@PID TESTCFG 401 10 6\n");
+        poll_step(10);
+        assert(AppPidTest_Status()->axis == 3u &&
+               fabsf(AppPidTest_Status()->speed_mps - 0.10f) < 1e-6f);
+        ULog_TestRx("@PID TESTCFG 402 10 9\n");
+        poll_step(10);
+        assert(AppPidTest_Status()->axis == 3u &&
+               fabsf(AppPidTest_Status()->speed_mps - 0.10f) < 1e-6f);
+        ULog_TestRx("@PID TESTCFG 403 200 0 12345\n");
+        poll_step(10);
+        assert(AppPidTest_Status()->axis == 0u &&
+               fabsf(AppPidTest_Status()->speed_mps - 2.0f) < 1e-6f);
+        ULog_TestRx("@PID TESTCFG 404 201 0 12345\n");
+        poll_step(10);
+        assert(AppPidTest_Status()->speed_mps == 2.0f);
+        ULog_TestRx("@PID ROUTECFG 405 20 0 50 15000\n");
+        poll_step(10);
+        assert(AppPidTest_Status()->state == PID_TEST_IDLE &&
+               AppPidTest_Status()->action == PID_TEST_ACTION_ROUTE &&
+               fabsf(AppPidTest_Status()->speed_mps - 0.20f) < 1e-6f);
+        assert(route_configured==1u);
         ULog_TestRx("@PID START\n");
         poll_step(10);
         assert(ULog_PidBurstActive() && capture_armed);
-        ULog_TestRx("@PID TEST 42 0\n");
+        ULog_TestRx("@PID TEST 406 8\n");
+        poll_step(10);
+        assert(AppPidTest_Status()->state == PID_TEST_RUNNING &&
+               !ULog_PidBurstActive());
+        /* Route mode uses ordinary ULog43.  A stale burst is released before
+         * starting the route, so the logger is not left in the high-rate
+         * suppression path. */
+        chassis.theta_pos=1.5707963268f;
+        chassis.vx_target=0.0f; chassis.vy_target=.20f;
+        poll_step(60);
+        assert(AppPidTest_Status()->state == PID_TEST_RUNNING);
+        assert(route_rows>0u); /* actual ULog43, without a high-rate burst */
+        chassis.target_reached = 1u;
+        poll_step(10);
+        assert(AppPidTest_Status()->state == PID_TEST_DONE &&
+               !ULog_PidBurstActive());
+        /* A route that does not reach its target must terminate by its
+         * configured deadline and remain resettable for the next run. */
+        poll_step(600); /* establish the 500 ms stationary observation */
+        ULog_TestRx("@PID TEST_RESET 407\n");
+        poll_step(10);
+        assert(AppPidTest_Status()->state == PID_TEST_IDLE && ULog_IsRecording());
+        ULog_TestRx("@PID ROUTECFG 408 10 0 20 100\n");
+        poll_step(10);
+        ULog_TestRx("@PID TEST 409 8\n");
         poll_step(10);
         assert(AppPidTest_Status()->state == PID_TEST_RUNNING);
-        ULog_TestRx("@PID TEST_STOP 43\n");
+        chassis.target_reached = 0u;
+        poll_step(110);
+        assert(AppPidTest_Status()->state == PID_TEST_TIMEOUT);
+        poll_step(600);
+        ULog_TestRx("@PID TEST_RESET 410\n");
         poll_step(10);
-        assert(AppPidTest_Status()->state == PID_TEST_CANCELLED);
+        assert(AppPidTest_Status()->state == PID_TEST_IDLE && ULog_IsRecording());
+        ULog_TestRx("@PID TEST_STOP 411\n");
+        poll_step(10);
+        assert(AppPidTest_Status()->state == PID_TEST_IDLE);
     }
     key=0; poll_step(30); key=1; poll_step(30); key=0; poll_step(30);
     assert(AppPidTest_Status()->state != PID_TEST_RUNNING);
@@ -437,6 +892,9 @@ int main(int argc, char **argv)
         command("@PID CONFIG 20 3 FL 5 700 900 120 0.4\n");assert(strstr(last,"PID_PARAM,20,4,FL,SET,"));assert(m[0]->speed_window_ms==5 && m[0]->integral_max==700 && m[0]->output_max==900 && m[0]->deadzone==120 && m[0]->ff_gain==0.4f);
         command("@PID CONFIG 21 4 FL 0 700 900 120 0.4\n");assert(strstr(last,"PID_ERROR,21,RANGE"));
         command("@PID CONFIG 22 4 X 5 700 900 120 0.4\n");assert(strstr(last,"PID_ERROR,22,AXIS"));
+        command("@PID CONFIG 23 4 FL 5 700 900 800 0.4\n");assert(strstr(last,"PID_PARAM,23,5,FL,SET,"));assert(m[0]->deadzone==800.0f);
+        command("@PID CONFIG 24 5 FL 5 700 900 1000 0.4\n");assert(strstr(last,"PID_PARAM,24,6,FL,SET,"));assert(m[0]->deadzone==1000.0f);
+        command("@PID CONFIG 25 6 FL 5 700 900 1001 0.4\n");assert(strstr(last,"PID_ERROR,25,RANGE"));assert(m[0]->deadzone==1000.0f);
         /* Exercise each remaining controller and check atomic IRQ restoration. */
         { const char *names[7]={"FL","FR","RL","RR","X","Y","TH"};
           for(unsigned axis=1;axis<6;axis++){

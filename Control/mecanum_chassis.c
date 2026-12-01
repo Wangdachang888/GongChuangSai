@@ -1,6 +1,7 @@
 #include "mecanum_chassis.h"
 #include <stdlib.h>
 #include "nav.h"
+#include "app_mode.h"
 
 /* ��ϵ���ʵ�����������̣���̬���䣩 */
 static Nav_t   s_nav;
@@ -202,7 +203,13 @@ static void Mecanum_PositionLoop(MecanumChassis_t *chassis, float dt)
         if (brake < spd_lim) {
             spd_lim = brake;
         }
-        if ((dist > chassis->position_tol) && (spd_lim < creep)) {
+        /* Only the isolated PID_Test build may request a route below the
+         * normal approach creep. Preserve competition braking behavior. */
+        if ((dist > chassis->position_tol) && (spd_lim < creep)
+#if APP_PID_TEST_ENABLE
+            && (chassis->max_speed > creep)
+#endif
+            ) {
             spd_lim = creep;
         }
         if (dist <= chassis->position_tol) {
@@ -236,6 +243,18 @@ static void Mecanum_PositionLoop(MecanumChassis_t *chassis, float dt)
         if (chassis->vx_target < -spd_lim) chassis->vx_target = -spd_lim;
         if (chassis->vy_target >  spd_lim) chassis->vy_target =  spd_lim;
         if (chassis->vy_target < -spd_lim) chassis->vy_target = -spd_lim;
+#if APP_PID_TEST_ENABLE
+        /* max_speed is the resultant translation cap in the route form,
+         * including diagonal moves. Preserve the existing X/Y direction. */
+        {
+            float norm = sqrtf(chassis->vx_target * chassis->vx_target +
+                               chassis->vy_target * chassis->vy_target);
+            if (norm > spd_lim && norm > 0.0f) {
+                chassis->vx_target *= spd_lim / norm;
+                chassis->vy_target *= spd_lim / norm;
+            }
+        }
+#endif
         if (chassis->omega_target >  w_lim) chassis->omega_target =  w_lim;
         if (chassis->omega_target < -w_lim) chassis->omega_target = -w_lim;
 

@@ -23,9 +23,10 @@ register(html);assert.equal([...html.matchAll(/\bid="([^"]+)"/g)].length,element
 for(const [id,v] of Object.entries({'play-rate':'1','wave-mode':'body','wave-window':'all','pid-axis':'omega','omega-mode':'wheels'}))elements.get(id).value=v;
 const tabs=[...html.matchAll(/<button[^>]+data-tab="[^"]+"[^>]*>/g)].map(m=>new Element('',m[0]));
 const solos=[...html.matchAll(/<button[^>]+data-solo="[^"]+"[^>]*>/g)].map(m=>new Element('',m[0]));
-const document={hidden:false,listeners:{},body:{classList:classes()},getElementById(id){assert(elements.has(id),'Missing element '+id);return elements.get(id);},addEventListener(k,fn){this.listeners[k]=fn;},querySelectorAll(s){return s==='.tab'?tabs:s==='.pane'?['transport','motor','pid','channels','settings','quality'].map(id=>elements.get(id)):s==='[data-solo]'?solos:[];}};
+const realtimePanel={classList:classes()};
+const document={querySelector(s){return s==='.realtime-connect'?realtimePanel:null;},hidden:false,listeners:{},body:{classList:classes()},getElementById(id){assert(elements.has(id),'Missing element '+id);return elements.get(id);},addEventListener(k,fn){this.listeners[k]=fn;},querySelectorAll(s){return s==='.tab'?tabs:s==='.pane'?['transport','motor','pid','channels','settings','quality'].map(id=>elements.get(id)):s==='[data-solo]'?solos:[];}};
 let now=0,rafId=0;const callbacks=new Map();
-const env={document,window:{devicePixelRatio:2,addEventListener(){}},innerWidth:1600,innerHeight:900,console,performance:{now:()=>now},requestAnimationFrame(cb){callbacks.set(++rafId,cb);return rafId;},cancelAnimationFrame(id){callbacks.delete(id);}};
+const env={setTimeout(){return 0;},clearTimeout(){},document,window:{devicePixelRatio:2,addEventListener(){}},innerWidth:1600,innerHeight:900,console,performance:{now:()=>now},requestAnimationFrame(cb){callbacks.set(++rafId,cb);return rafId;},cancelAnimationFrame(id){callbacks.delete(id);}};
 vm.createContext(env);vm.runInContext(script,env);const el=id=>elements.get(id);
 function advance(ms){now+=ms;const work=[...callbacks.values()];callbacks.clear();work.forEach(cb=>cb(now));}
 function near(a,b,eps=1e-8){assert(Math.abs(a-b)<eps,`${a} != ${b}`);}
@@ -77,10 +78,36 @@ const burst='timestamp_ms,fl_target,fl_actual,fl_output,fr_target,fr_actual,fr_o
 
 env.loadPidBurst(burst,'burst.csv');assert(env.S.pidBurst);assert(el('pid-burst-status').textContent.includes('burst.csv'));assert(el('pid-burst-metrics').innerHTML.includes('FL 左前轮'));
 const rawBurst='#BTLOG,PID_BEGIN,timestamp_ms,fl_target,fl_actual\n#BTLOG,PID,0,20,0\n#BTLOG,PID,10,20,20\n#BTLOG,PID_END';const rawBurstData=env.parsePidBurstCsv(rawBurst);assert.equal(rawBurstData.rows.length,2);assert.equal(rawBurstData.fields.fl_actual,2);
+
+// Voltage travels separately from 13-column wheel frames, including archives.
+{
+  const row=(seq,ms)=>'#BTLOG,PID_LIVE,'+seq+','+ms+','+new Array(12).fill(1).join(',')+'\n';
+  const text=row(1,95)+'#BTLOG,PID_VOLT,20,100,12.34,13.78\n#BTLOG,PID_IOUT,20,100,1.1,2.2,3.3,4.4\n'+row(2,105)+row(3,250)+row(4,255)+'#BTLOG,PID_ARMED,storage_hz=100,realtime_hz=200\n'+row(5,260);
+  const ioutLine='';
+  const parts=env.pidLiveParts([text.slice(0,48),text.slice(48,81),text.slice(81)]),csv=parts.join(''),v=env.parsePidBurstCsv(csv);
+  assert.equal(v.rows.length,5);assert.equal(v.fields.fl_i_out,15);assert(Math.abs(v.rows[1][v.fields.fl_i_out]-1.1)<1e-6);assert.equal(v.header.length,19);
+  const d=v.fields.driver_voltage,b=v.fields.board_voltage;
+  assert(Number.isNaN(v.rows[0][d]));near(v.rows[1][d],12.34);near(v.rows[1][b],13.78);near(v.rows[2][d],12.34);
+  assert(Number.isNaN(v.rows[3][d]));assert(Number.isNaN(v.rows[4][d]));
+  assert(csv.trim().split('\n').every(x=>x.split(',').length===19));
+  const broken=csv.split('\n')[0]+'\n'+new Array(19).fill(1).join(',');
+  const recovered=env.parsePidBurstCsv(broken);assert.equal(recovered.rows.length,1);assert.equal(recovered.rows[0].length,19);
+  env.loadPidBurst(csv,'voltage.csv');assert(draws.some(x=>x.id==='pid-analysis-voltage'&&x.text?.includes('12.34')));
+  env.resetPidStream();env.receivePidLine('#BTLOG,PID_VOLT,1,100,,13.78');assert.equal(vm.runInContext('pidStream.voltage.length',env),0);const decoded=[],decoder=env.createPidWireDecoder(t=>{decoded.push(t);t.trim().split(/\r?\n/).forEach(env.receivePidLine);});
+  const frame=new Uint8Array(16),view=new DataView(frame.buffer);frame.set([165,90,1,3]);view.setUint16(4,20,true);view.setUint32(6,100,true);view.setInt16(10,1234,true);view.setInt16(12,1378,true);view.setUint16(14,env.pidCrc(frame.slice(2,14)),true);
+  decoder.feed(frame.slice(0,7));decoder.feed(frame.slice(7));assert.equal(decoded.length,1);assert(decoded[0].includes('12.34,13.78'));
+  assert.equal(vm.runInContext('pidStream.voltage.length',env),1);
+  const bad=frame.slice();bad[10]^=1;decoder.feed(bad);decoder.feed(frame);assert.equal(decoded.length,2);assert.equal(vm.runInContext('pidStream.crc',env),1);
+  vm.runInContext('pidStream.live=[[105,...new Array(12).fill(1)],[300,...new Array(12).fill(1)]];',env);
+  const direct=env.parsePidBurstCsv(env.pidCsv());near(direct.rows[0][direct.fields.driver_voltage],12.34);assert(Number.isNaN(direct.rows[1][direct.fields.driver_voltage]));
+  env.loadPidBurst(burst,'burst.csv');env.resetPidStream();
+  console.log('PASS: voltage binary CRC/fragments, archived 15-column CSV, expiry/reset/missing values, legacy recovery and imported voltage plot.');
+}
 console.log('PASS: firmware mapping; 7 signed kinematic cases; real 2216-frame log; zero angular placeholder; timestamp gaps/wrap/reset; missing values; wheel geometry/solo; map zoom; wave scaling/window statistics; all tabs; playback rates/pause/seek/end; remapping; v3/v4 parity.');
 
 // Continuous live reception and the rolling cache have independent limits.
 env.pidWireSelfTest();
+assert.equal(vm.runInContext('pidStream.voltage.length',env),300);
 assert.equal(vm.runInContext('pidStream.live.length',env),4000);
 assert.equal(vm.runInContext('pidStream.stored.length',env),2000);
 assert.equal(vm.runInContext('pidStream.complete',env),true);
@@ -131,7 +158,42 @@ fs.writeFileSync('tmp/stm32f4xx_hal.h',`
 #ifndef PID_PARITY_HAL
 #define PID_PARITY_HAL
 #include <stdint.h>
-typedef struct {int32_t cnt;uint32_t ccr[4];} TIM_HandleTypeDef;
+#if defined(__GNUC__)
+#define PID_UNUSED __attribute__((unused))
+#else
+#define PID_UNUSED
+#endif
+typedef struct {uint32_t CR1;} TIM_TypeDef;
+typedef struct {TIM_TypeDef *Instance;int32_t cnt;uint32_t ccr[4];} TIM_HandleTypeDef;
+typedef struct {uint32_t DEMCR;} CoreDebug_Type;
+typedef struct {uint32_t CTRL,CYCCNT;} DWT_Type;
+typedef struct {uint32_t EXTICR[4];} SYSCFG_Type;
+typedef struct {uint32_t IMR,RTSR,FTSR,PR;} EXTI_Type;
+static CoreDebug_Type coredebug_stub PID_UNUSED; static DWT_Type dwt_stub PID_UNUSED;
+static SYSCFG_Type syscfg_stub PID_UNUSED; static EXTI_Type exti_stub PID_UNUSED;
+#define CoreDebug (&coredebug_stub)
+#define DWT (&dwt_stub)
+#define SYSCFG (&syscfg_stub)
+#define EXTI (&exti_stub)
+#define CoreDebug_DEMCR_TRCENA_Msk (1u<<24)
+#define DWT_CTRL_CYCCNTENA_Msk 1u
+static TIM_TypeDef tim2_stub PID_UNUSED,tim3_stub PID_UNUSED,tim4_stub PID_UNUSED,tim5_stub PID_UNUSED;
+#define TIM2 (&tim2_stub)
+#define TIM3 (&tim3_stub)
+#define TIM4 (&tim4_stub)
+#define TIM5 (&tim5_stub)
+#define TIM_CR1_DIR (1u<<4)
+typedef int IRQn_Type;
+#define EXTI15_10_IRQn 40
+#define EXTI4_IRQn 10
+#define EXTI9_5_IRQn 23
+#define EXTI0_IRQn 6
+#define __HAL_RCC_SYSCFG_CLK_ENABLE() ((void)0)
+static void HAL_NVIC_SetPriority(IRQn_Type n,uint32_t p,uint32_t s) PID_UNUSED;
+static void HAL_NVIC_SetPriority(IRQn_Type n,uint32_t p,uint32_t s){(void)n;(void)p;(void)s;}
+static void HAL_NVIC_EnableIRQ(IRQn_Type n) PID_UNUSED;
+static void HAL_NVIC_EnableIRQ(IRQn_Type n){(void)n;}
+static uint32_t SystemCoreClock PID_UNUSED=168000000u;
 #define TIM_CHANNEL_1 0
 #define TIM_CHANNEL_2 1
 #define __HAL_TIM_GET_COUNTER(t) ((t)->cnt)
@@ -345,11 +407,30 @@ const asyncGuard=setTimeout(()=>{console.error('FAIL: asynchronous test stalled'
   env.setTimeout=fn=>{timers.set(++timerId,fn);return timerId;};env.clearTimeout=id=>timers.delete(id);
   const local=new Map();env.localStorage={getItem:k=>local.get(k)||null,setItem:(k,v)=>local.set(k,v)};
   const model=Object.fromEntries(Object.entries(metadata.axes).map(([axis,p])=>[axis,{...p,editable:true}]));let revision=2,input='',setCount=0,parked=true,corruptReadback=false,suppress=false,blockedAxis=null,rejectSetAxis=null,dropSetAxis=null,changeFinal=false;
-  const wireDecoder=env.createPidWireDecoder(env.bt10DecodedText),commands=[];
+  const wireDecoder=env.createPidWireDecoder(env.bt10DecodedText),commands=[];let testAction=8,suppressRing='',ringConfigReply='RING_CONFIGURED',visualStartExtra='';
   env.pidMockWrite=async bytes=>{
     assert(bytes.length<=20);input+=Buffer.from(bytes).toString();if(!input.endsWith('\n'))return;
     const t=input.trim().split(' ');commands.push(input);input='';const op=t[1],id=Number(t[2]),axis=t[op==='SET'?4:3];
     if(suppress)return;
+    if(op===suppressRing)return;
+    if(['RINGCAL','RINGCFG','MATCAL','MATCFG'].includes(op)){wireDecoder.feed(Buffer.from('#BTLOG,PID_TEST,'+id+','+(op.endsWith('CAL')?'RING_CALIBRATED':ringConfigReply)+',0,0,9\n'));return;}
+    if(op==='PICKCFG'){testAction=10;wireDecoder.feed(Buffer.from('#BTLOG,PID_TEST,'+id+',PICK_CONFIGURED,0,0,10\n'));return;}
+    if(op==='ROUTECFG'){testAction=8;
+      wireDecoder.feed(Buffer.from('#BTLOG,PID_TEST,'+id+',ROUTE_CONFIGURED,0,0,8\n'));return;
+    }
+    if(op==='TEST'){
+      assert(['8','9','10'].includes(t[3]));testAction=Number(t[3]);
+      wireDecoder.feed(Buffer.from('#BTLOG,PID_TEST,'+id+',STARTED,1,0,'+testAction+(testAction===9?visualStartExtra:'')+'\n'));return;
+    }
+    if(op==='TEST_RESET'){
+      wireDecoder.feed(Buffer.from('#BTLOG,PID_TEST,'+id+',READY,0,0,8\n'));return;
+    }
+    if(op==='TEST_STOP'){
+      wireDecoder.feed(Buffer.from('#BTLOG,PID_TEST,'+id+',STOPPED,3,2,8\n'));return;
+    }
+    if(op==='TEST_STATUS'){
+      wireDecoder.feed(Buffer.from('#BTLOG,PID_TEST,'+id+',TIMEOUT,4,3,8\n'));return;
+    }
     if(op==='SET'){
       if(axis===rejectSetAxis){wireDecoder.feed(Buffer.from('#BTLOG,PID_ERROR,'+id+',STALE_REVISION\n'));return;}
       assert.equal(Number(t[3]),revision);assert(parked);setCount++;revision++;
@@ -362,6 +443,245 @@ const asyncGuard=setTimeout(()=>{console.error('FAIL: asynchronous test stalled'
     const data=Buffer.from(response);for(let i=0;i<data.length;i+=7)wireDecoder.feed(data.subarray(i,i+7));
   };
   vm.runInContext('bt10.device={gatt:{connected:true}};bt10.writeCharacteristic={writeValueWithResponse:pidMockWrite};pidOnline.current={};',env);
+  // Applying the route must select action 8 only after the matching ACK.
+  // Starting it must not arm high-rate PID capture, even with old live rows.
+  env.resetPidStream();el('pid-test-action').value='0';
+  assert.equal(await env.pidRouteConfig(),true);assert.equal(el('pid-test-action').value,'8');
+  assert(el('pid-test-status-text').textContent.includes('已由车辆确认'));
+  vm.runInContext('pidStream.liveCount=1;pidStream.complete=false;',env);
+  env.queueRealtimeRow(makeRow(123));
+  const routeStart=commands.length;
+  assert.equal(await env.pidTestRun(),true);
+  assert.equal(commands.length,routeStart+1);assert(commands.at(-1).trim().endsWith(' 8'));
+  assert(!commands.slice(routeStart).some(c=>c.trim()==='@PID START'));
+  assert.equal(env.S.rows.length,0);assert.equal(vm.runInContext('realtime.pending.length',env),0);
+  assert.equal(vm.runInContext('pidStream.liveCount',env),0);
+  const routeRunning=makeRow(456),routeDone=makeRow(506);
+  routeRunning[2]=1;routeDone[2]=2;routeDone[6]=1;
+  const routeDownloads=downloads.length;
+  wireDecoder.feed(Buffer.from(routeRunning.join(',')+'\n'+routeDone.join(',')+'\n#BTLOG,END\n'));
+  env.flushRealtime();await env.archiveFlush();
+  assert.equal(env.S.rows.length,2);assert.equal(env.S.rows[0].length,43);
+  assert.equal(vm.runInContext('pidStream.complete',env),true);
+  assert.equal(vm.runInContext('pidTest.state',env),'DONE');
+  assert(el('pid-test-status-text').textContent.includes('已到位'));
+  const firstRouteId=vm.runInContext('archive.lastId',env),firstRoute=await env.archiveGet(firstRouteId);
+  assert.equal(firstRoute.ended,true);assert.equal(firstRoute.frames,2);
+  assert.equal(downloads.length,routeDownloads+1);assert.equal(downloads.at(-1).text,firstRoute.text);
+  // A second route needs no MCU reset or high-rate handshake. Each STARTED
+  // resets plots, pending rows, terminal evidence and automatic END download.
+  for(const [terminal,expected,label] of [[4,'TIMEOUT','未确认到位'],[null,'ENDED','未收到终态帧']]){
+    await env.pidTestPrepare();assert.equal(vm.runInContext('pidTest.state',env),'READY');
+    await env.pidRouteConfig();assert.equal(await env.pidTestRun(),true);
+    assert.equal(env.S.rows.length,0);assert.equal(vm.runInContext('pidTest.routeTerminal',env),null);
+    const row=makeRow(1000+downloads.length);row[2]=terminal??1;row[6]=terminal===4?3:0;
+    wireDecoder.feed(Buffer.from(row.join(',')+'\n#BTLOG,END\n'));
+    env.flushRealtime();await env.archiveFlush();
+    assert.equal(vm.runInContext('pidTest.state',env),expected);
+    assert(el('pid-test-status-text').textContent.includes(label));
+    const roundId=vm.runInContext('archive.lastId',env),round=await env.archiveGet(roundId);
+    assert.notEqual(roundId,firstRouteId);assert.equal(round.ended,true);assert.equal(round.frames,1);
+    assert.equal(env.S.rows.length,1);assert(!round.text.includes(routeDone.join(',')));
+    assert.equal(downloads.at(-1).text,round.text);
+  }
+  assert.equal(downloads.length,routeDownloads+3);
+  await env.pidTestCommand('STATUS');assert.equal(vm.runInContext('pidTest.state',env),'TIMEOUT');
+  assert(el('pid-test-status-text').textContent.includes('未确认到位'));
+  await env.pidTestPrepare();await env.pidRouteConfig();await env.pidTestRun();
+  await env.pidTestCommand('STOP');assert.equal(vm.runInContext('pidTest.state',env),'CANCELLED');
+  assert(el('pid-test-status-text').textContent.includes('已取消'));
+  wireDecoder.feed(Buffer.from('#BTLOG,END\n'));await env.archiveFlush();
+  assert.equal(downloads.length,routeDownloads+4);
+  console.log('PASS: route ACK selects action 8; no PID_ARMED; stale rows released; isolated 43-column rounds/downloads; DONE/TIMEOUT/missing-terminal, STATUS recovery and STOP.');
+  {
+  // Ring workflow waits for each matching ACK; no high-rate ARM or implicit PID write.
+  ['ring-target','ring-mode','ring-speed','ring-step','ring-tolerance','ring-duration'].forEach((k,i)=>el(k).value=['2','0','5','10','8','30'][i]);
+  const ringStart=commands.length;
+  assert.equal(await env.startRingTest(),true);
+  assert.deepEqual(commands.slice(ringStart).map(c=>c.trim().split(' ')[1]),['TEST_RESET','RINGCFG','TEST']);
+  assert.equal(commands.at(-1).trim().split(' ')[3],'9');
+  assert.equal(env.S.rows.length,0);assert.equal(vm.runInContext('pidTest.action',env),9);
+  wireDecoder.feed(Buffer.from('#BTLOG,RING,1000,1,0,2,0,2,1,0,0,0,1,0,20,-12,180,108,0,NONE\n'));
+  assert(el('ring-status').textContent.includes('dx 20 px / dy -12 px'));
+  const count=vm.runInContext('ringLive.rows.length',env);
+  env.receiveRingLine('#BTLOG,RING,1000,1,0,2,0,2,1,0,0,0,1,0,,0,180,108,0,NONE');
+  assert.equal(vm.runInContext('ringLive.rows.length',env),count);
+  wireDecoder.feed(Buffer.from('#BTLOG,RING,2000,2,1,2,0,7,1,2,0,0,1,0,1,-1,161,119,0,CANCELLED\n#BTLOG,END\n'));
+  await env.archiveFlush();assert.equal(vm.runInContext('pidTest.state',env),'DONE');assert(el('pid-test-status-text').textContent.includes('观察时间结束'));
+  env.downloadRing();assert(downloads.at(-1).name.includes('BT10_ring'));assert.equal(downloads.at(-1).text.trim().split('\n').length,3);
+  assert(draws.some(v=>v.id==='ring-view'&&v.k==='arc'));assert(draws.some(v=>v.id==='ring-error-chart'&&v.k==='lineTo'));
+  const feedback=(phase,valid,step=0)=>env.receiveRingLine(['#BTLOG','RING',2050,1,0,2,0,phase,2,step,0,0,valid,0,20,-12,180,108,0,'NONE'].join(','));
+  const arcs=draws.filter(v=>v.id==='ring-view'&&v.k==='arc').length;
+  feedback(1,0);
+  assert(el('ring-status').textContent.includes('等待相机 ALIGN 应答'));
+  assert.equal(draws.filter(v=>v.id==='ring-view'&&v.k==='arc').length,arcs,'no invented circle before the first observed position of this session');
+  feedback(2,0);assert(el('ring-status').textContent.includes('相机已接单'));assert(el('ring-status').textContent.includes('10 秒'));
+  feedback(4,1);assert(el('ring-status').textContent.includes('移动前的历史观测'));assert(!el('ring-status').textContent.includes('观测新鲜'));
+  feedback(2,0,1);assert(el('ring-status').textContent.includes('2.5 秒'));assert(el('ring-status').textContent.includes('观测无效'));
+  // Motion modes require a nonsingular signed calibration, before any RESET.
+  el('ring-mode').value='1';let beforeRing=commands.length;
+  assert.equal(await env.startRingTest(),false);assert.equal(commands.length,beforeRing);
+  assert.equal(el('ring-calibration').open,true);
+  // Calibration uses actual signed displacements and sequential A->B->C samples.
+  // All helper buttons must remain local; stale/simulated/wrong-target data cannot be captured.
+  const calibrationCommands=commands.length;
+  env.receiveRingLine('#BTLOG,RING,2100,1,0,2,0,2,1,3,0,0,1,0,20,-12,180,108,0,NONE');
+  assert.equal(el('ring-cal-capture-a').onclick(),true);
+  assert.equal(el('ring-cal-a-cx').value,'180');
+  el('ring-target').value='3';assert.equal(env.captureRingCalibration('b'),false);el('ring-target').value='2';
+  advance(451);assert.equal(env.captureRingCalibration('b'),false);
+  env.receiveRingLine('#BTLOG,RING,2200,1,0,2,0,2,1,4,0,0,1,0,20,4,180,124,0,NONE');
+  assert.equal(env.captureRingCalibration('b'),true);
+  env.receiveRingLine('#BTLOG,RING,2300,1,0,2,0,2,1,5,0,0,1,0,0,4,160,124,0,NONE');
+  assert.equal(env.captureRingCalibration('c'),true);
+  el('ring-cal-distance-x').value='2';el('ring-cal-distance-y').value='2';
+  assert.equal(el('ring-cal-calculate').onclick(),true);
+  for(const [k,v] of Object.entries({'00':0,'01':-1000,'10':800,'11':0}))near(Number(el('ring-j'+k).value),v);
+  assert(el('ring-cal-message').textContent.includes('尚未写车'));
+  env.receiveRingLine('#BTLOG,RING,2400,1,0,2,0,2,1,6,0,0,1,0,20,-12,180,108,0,NONE');
+  assert(el('ring-cal-preview').textContent.includes('前进 5.25 mm'));
+  assert(el('ring-cal-preview').textContent.includes('左移 7.00 mm'));
+  // Negative measured displacements preserve signs; C must be differenced against B, not A.
+  el('ring-cal-b-cy').value='92';el('ring-cal-c-cx').value='200';el('ring-cal-c-cy').value='92';
+  el('ring-cal-distance-x').value='-2';el('ring-cal-distance-y').value='-2';
+  assert.equal(env.calculateRingCalibration(),true);
+  for(const [k,v] of Object.entries({'00':0,'01':-1000,'10':800,'11':0}))near(Number(el('ring-j'+k).value),v);
+  el('ring-cal-distance-x').value='';assert.equal(env.calculateRingCalibration(),false);
+  el('ring-cal-distance-x').value='-2';el('ring-cal-c-cx').value='180';el('ring-cal-c-cy').value='76';
+  assert.equal(env.calculateRingCalibration(),false);assert(el('ring-cal-message').textContent.includes('近似平行'));
+  near(Number(el('ring-j01').value),-1000);
+  el('ring-cal-c-cy').value='93';assert.equal(env.calculateRingCalibration(),false);
+  assert(el('ring-cal-message').textContent.includes('小于 4 px'));
+  env.clearRingCalibration();assert.equal(el('ring-cal-a-cx').value,'');near(Number(el('ring-j01').value),-1000);
+  // Matrix with cross-axis coupling must also produce a consistent signed correction.
+  for(const [p,xy] of Object.entries({a:[180,108],b:[184,124],c:[164,130]}))for(const [i,axis] of ['cx','cy'].entries())el('ring-cal-'+p+'-'+axis).value=String(xy[i]);
+  el('ring-cal-distance-x').value='2';el('ring-cal-distance-y').value='2';assert.equal(env.calculateRingCalibration(),true);
+  assert(el('ring-cal-preview').textContent.includes('前进 2.44 mm'));assert(el('ring-cal-preview').textContent.includes('左移 7.49 mm'));
+  el('ring-step').value='2';el('ring-step').onchange();assert(el('ring-cal-preview').textContent.includes('合成步长 2.00 mm'));el('ring-step').value='10';
+  assert.equal(commands.length,calibrationCommands,'calibration and preview must not send Bluetooth commands');
+  console.log('PASS: three-point signed calibration, sequential differences, cm/m conversion, stale/target checks, degeneracy rejection and local-only direction preview.');
+  for(const [k,v] of Object.entries({'00':'0','01':'-1000','10':'800','11':'0'}))el('ring-j'+k).value=v;
+  beforeRing=commands.length;assert.equal(await env.startRingTest(),true);
+  assert.deepEqual(commands.slice(beforeRing).map(c=>c.trim().split(' ')[1]),['TEST_RESET','RINGCAL','RINGCFG','TEST']);
+  wireDecoder.feed(Buffer.from('#BTLOG,RING,3000,2,1,2,1,6,2,4,2,1,1,0,1,-1,161,119,4,NONE\n#BTLOG,END\n'));
+  await env.archiveFlush();assert(el('pid-test-status-text').textContent.includes('对齐完成'));
+  // The MCU now checks the real camera before acknowledging RINGCFG.
+  ringConfigReply='RING_CAMERA_TIMEOUT';const cameraFailureStart=commands.length;
+  assert.equal(await env.startRingTest(),false);
+  assert(!commands.slice(cameraFailureStart).some(c=>c.startsWith('@PID TEST ')));
+  assert(el('ring-status').textContent.includes('2 秒内没有确认空闲'));
+  wireDecoder.feed(Buffer.from('#BTLOG,RING_DIAG,100,RING_CAMERA_TIMEOUT,1,3,0,2,0,0,NONE\n'));
+  assert(el('ring-diagnostics').textContent.includes('有效帧 0 / 错帧 2'));
+  assert(el('ring-diagnostics').textContent.includes('等待空闲确认'));
+  ringConfigReply='RING_CONFIGURED';
+  // Cancelling while CFG awaits a reply must not send RUN after a late ACK.
+  suppressRing='RINGCFG';const pendingStart=env.startRingTest();
+  for(let i=0;i<100&&!vm.runInContext("ringLive.pending?.expected==='RING_CONFIGURED'",env);i++)await Promise.resolve();
+  const pendingId=vm.runInContext('ringLive.pending.id',env);
+  for(let i=0;i<100&&!commands.some(c=>c.startsWith('@PID RINGCFG '+pendingId+' '));i++)await Promise.resolve();
+  assert(commands.some(c=>c.startsWith('@PID RINGCFG '+pendingId+' ')));
+  const beforeStop=commands.length;
+  assert.equal(await env.pidSlowConfig(),false);
+  await assert.rejects(env.pidTestCommand('STATUS'));
+  assert.equal(await env.readVehiclePid(),null);
+  await env.sendPidCommand('START');
+  assert.equal(commands.length,beforeStop,'unrelated controls must not overwrite the ring request or arm capture');
+  const preparing=el('ring-status').textContent;env.renderRing();assert.equal(el('ring-status').textContent,preparing,'old observation redraw must not replace startup progress');
+  await env.pidTestStop();assert.equal(await pendingStart,false);
+  wireDecoder.feed(Buffer.from('#BTLOG,PID_TEST,'+pendingId+',RING_CONFIGURED,0,0,9\n'));
+  assert(!commands.slice(beforeStop).some(c=>c.startsWith('@PID TEST ')));
+  suppressRing='';vm.runInContext("pidTest.state='DONE'",env);
+  assert.equal(env.ringSelfTest(),true);env.downloadRing();assert(downloads.at(-1).name.startsWith('SIMULATED_'));assert(el('ring-status').textContent.includes('网页模拟'));
+  assert.equal(env.captureRingCalibration('a'),false,'simulation cannot become a measured calibration sample');
+  assert(el('ring-cal-preview').textContent.includes('等待当前编号的新鲜实车观测'));
+  assert.equal(vm.runInContext('ringLive.rows.length',env),50);
+  console.log('PASS: ring RESET/CAL/CFG/RUN ACK chain; no ARM; calibration gate; live pixel axes/export; observe vs align end; cancellation/late ACK; simulation isolated.');
+  }
+  // Static material reuses action 9 but never ring observations or calibration.
+  vm.runInContext("pidTest.state='DONE'",env);
+  el('ring-subject').value='MATERIAL_STATIC';assert.equal(env.switchRingSubject(),true);
+  assert.equal(el('ring-j01').value,'');assert.equal(vm.runInContext('ringLive.rows.length',env),0);
+  el('ring-target').value='6';el('ring-mode').value='1';const materialBefore=commands.length;
+  assert.equal(await env.startRingTest(),false);assert.equal(commands.length,materialBefore);
+  el('ring-mode').value='0';assert.equal(await env.startRingTest(),true);
+  assert.deepEqual(commands.slice(materialBefore).map(c=>c.trim().split(' ')[1]),['TEST_RESET','MATCFG','TEST']);
+  assert(commands.at(-2).includes(' 6 0 5 10 8 30000'));
+  wireDecoder.feed(Buffer.from('#BTLOG,RING,4000,1,0,2,0,2,3,0,0,0,1,0,20,-12,180,108,0,NONE\n'));
+  assert.equal(vm.runInContext('ringLive.rows.length',env),0,'ring telemetry cannot become material feedback');
+  wireDecoder.feed(Buffer.from('#BTLOG,MATERIAL_STATIC,4000,1,0,6,0,2,3,0,0,0,1,0,20,-12,180,108,0,NONE\n'));
+  assert(el('ring-status').textContent.includes('浅蓝色物料'));assert.equal(env.captureRingCalibration('a'),true);
+  el('ring-subject').value='RING';assert.equal(env.switchRingSubject(),false);assert.equal(el('ring-subject').value,'MATERIAL_STATIC');
+  await env.pidTestStop();wireDecoder.feed(Buffer.from('#BTLOG,END\n'));await env.archiveFlush();
+  vm.runInContext("pidTest.state='DONE'",env);
+  for(const [k,v] of Object.entries({'00':'0','01':'-700','10':'600','11':'0'}))el('ring-j'+k).value=v;
+  el('ring-mode').value='1';const materialMotion=commands.length;assert.equal(await env.startRingTest(),true);
+  assert.deepEqual(commands.slice(materialMotion).map(c=>c.trim().split(' ')[1]),['TEST_RESET','MATCAL','MATCFG','TEST']);
+  wireDecoder.feed(Buffer.from('#BTLOG,MATERIAL_STATIC,5000,2,1,6,1,6,4,4,2,1,1,0,1,-1,161,119,4,NONE\n#BTLOG,END\n'));
+  await env.archiveFlush();env.downloadRing();assert(downloads.at(-1).name.includes('static_material'));
+  assert(downloads.at(-1).text.includes('MATERIAL_STATIC'));
+  // Bind to the actual RUN reply, including MCU reset and uint32 clock wrap.
+  el('ring-mode').value='0';
+  const visualLine=(stamp,session,state=1,step=0)=>`#BTLOG,MATERIAL_STATIC,${stamp},${state},0,6,0,2,${session},${step},0,0,1,0,20,-12,180,108,0,NONE`;
+  visualStartExtra=',5,6000';assert.equal(await env.startRingTest(),true);
+  assert.equal(vm.runInContext('ringLive.activeSession',env),5);
+  assert.equal(env.receiveRingLine(visualLine(6100,4,2)),false,'late terminal from previous round ignored');
+  assert.equal(env.receiveRingLine(visualLine(5999,5)),false,'pre-start timestamp ignored');
+  assert.equal(env.receiveRingLine(visualLine(6100,5,1,2)),true);
+  advance(1600);env.renderRing();assert(el('ring-status').textContent.includes('车辆当前状态未知'));
+  assert.equal(env.receiveRingLine(visualLine(6050,5,1,2)),false,'timestamp regression ignored');
+  assert.equal(env.receiveRingLine(visualLine(6200,5,1,1)),false,'step regression ignored');
+  assert.equal(vm.runInContext('pidTest.routeTerminal',env),null);
+  assert.equal(env.receiveRingLine(visualLine(6200,5,3,2)),true);
+  assert.equal(env.receiveRingLine(visualLine(6300,5,1,2)),false,'terminal must not return to running');
+  wireDecoder.feed(Buffer.from('#BTLOG,END\n'));await env.archiveFlush();
+  visualStartExtra=',1,100';assert.equal(await env.startRingTest(),true);
+  assert.equal(env.receiveRingLine(visualLine(200,1)),true,'MCU-only power cycle may reset session to one');
+  env.receiveRingLine(visualLine(300,1,3));wireDecoder.feed(Buffer.from('#BTLOG,END\n'));await env.archiveFlush();
+  visualStartExtra=',65535,4294967200';assert.equal(await env.startRingTest(),true);
+  assert.equal(env.receiveRingLine(visualLine(5,65535)),true,'uint32 timestamp rollover supported');
+  env.receiveRingLine(visualLine(105,65535,3));wireDecoder.feed(Buffer.from('#BTLOG,END\n'));await env.archiveFlush();visualStartExtra='';
+  console.log('PASS: visual STARTED session/time binding, old terminal/pre-start/out-of-order rejection, MCU reset and clock wrap.');
+  // A cancelled request waiting behind another BLE write must never reach UART.
+  let releaseQueue;env.heldVisualWrite=new Promise(resolve=>{releaseQueue=resolve;});
+  vm.runInContext('bt10.txWork=heldVisualWrite',env);
+  const queuedCount=commands.length;
+  const queued=env.ringExchange(id=>`@PID TEST ${id} 9\n`,'STARTED',vm.runInContext('ringLive.generation',env));
+  const cancelled=assert.rejects(queued,/已取消/);
+  env.cancelRingSequence();await cancelled;releaseQueue();
+  await vm.runInContext('bt10.txWork',env);
+  assert.equal(commands.length,queuedCount,'cancelled queued RUN must not move vehicle');
+  el('ring-subject').value='RING';assert.equal(env.switchRingSubject(),true);
+  near(Number(el('ring-j01').value),-1000);
+  el('ring-subject').value='MATERIAL_STATIC';assert.equal(env.switchRingSubject(),true);
+  near(Number(el('ring-j01').value),-700);
+  const beforeStaticDemo=commands.length;assert.equal(env.ringSelfTest(),true);env.downloadRing();
+  assert(downloads.at(-1).name.includes('SIMULATED_static_material'));
+  assert.equal(commands.length,beforeStaticDemo,'material demo must not send hardware commands');
+  assert.equal(env.captureRingCalibration('a'),false);
+  el('ring-subject').value='RING';env.switchRingSubject();
+  console.log('PASS: static material six-colour CFG/CAL/RUN; independent calibration; subject isolation; running switch gate; real observations/export and local-only demo.');
+  vm.runInContext("pidTest.state='DONE'",env);
+  el('pick-zero-confirm').checked=false;let pickBefore=commands.length;
+  assert.equal(await env.startPickTest(),false);assert.equal(commands.length,pickBefore);
+  for(const mode of ['0','1'])for(const slot of ['3','1','2']){
+    vm.runInContext("pidTest.state='DONE'",env);
+    el('pick-slot').value=slot;el('pick-mode').value=mode;el('pick-clockwise').value='1';el('pick-zero-confirm').checked=true;
+    pickBefore=commands.length;assert.equal(await env.startPickTest(),true);
+    const sent=commands.slice(pickBefore);assert(sent[0].startsWith('@PID TEST_RESET '));
+    assert(sent[1].includes(' '+slot+' '+mode+' 1'));assert(sent[2].endsWith(' 10\n'));
+    assert(!sent.some(c=>c.startsWith('@PID START')));assert.equal(el('pick-zero-confirm').checked,false);
+    wireDecoder.feed(Buffer.from('#BTLOG,PICK,12300,2,19,0,'+slot+'\n'));
+    assert(el('pick-status').textContent.includes('完成'));
+    await env.pidTestStop();
+  }
+  vm.runInContext("pidTest.state='DONE'",env);el('pick-zero-confirm').checked=true;
+  suppressRing='PICKCFG';pickBefore=commands.length;const pendingPick=env.startPickTest();
+  for(let i=0;i<100&&!vm.runInContext("ringLive.pending?.expected==='PICK_CONFIGURED'",env);i++)await Promise.resolve();
+  const oldPickId=vm.runInContext('ringLive.pending.id',env);await env.pidTestStop();assert.equal(await pendingPick,false);
+  wireDecoder.feed(Buffer.from('#BTLOG,PID_TEST,'+oldPickId+',PICK_CONFIGURED,0,0,10\n'));
+  assert(!commands.slice(pickBefore).some(c=>/^@PID TEST \d+ 10/.test(c)));
+  suppressRing='';vm.runInContext("pidTest.state='DONE'",env);
+  console.log('PASS: pick manual-zero gate; RESET/CFG/RUN10 sequence, six slot/mode selections; no Burst; telemetry; cancel/late ACK.');
   await env.readVehiclePid();assert.equal(vm.runInContext('Object.keys(pidOnline.current).length',env),7);assert.equal(el('pid-param-kp').value,'3');
   el('pid-param-kp').value='2.7';el('pid-param-ki').value='1.5';el('pid-param-kd').value='0';
   const applied=await env.writeVehiclePid();assert.equal(applied.kp,2.7);assert.equal(setCount,1);assert(el('pid-param-status').textContent.includes('读回确认'));

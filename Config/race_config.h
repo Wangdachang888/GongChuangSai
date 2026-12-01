@@ -123,6 +123,9 @@
 #ifndef RACE_GRIP_J11_PX_PER_M
 #define RACE_GRIP_J11_PX_PER_M       0.0f
 #endif
+/* PID_Test explicit T-tray mode: mount the stem inward at 180 deg. */
+#define RACE_PICK_SLOT_HOME_DEG 180.0f
+#define RACE_PICK_SLOT_RELEASE_MS 500U
 #define RACE_PICK_ENABLE            1U
 #define RACE_PICK_DIRECT_KEY_TEST   0U
 #define RACE_PICK_TURNTABLE_ENABLE  1U
